@@ -1,0 +1,1885 @@
+# Sprint OS: guid, the GUI server, a ring-3 process. It owns the framebuffer (mapped by the kernel), reads keyboard and
+# mouse events through the input system call, draws the window system (wm) with its built-in applications, and serves
+# other processes over messages (name "gui", see guiclient.sp): a client draws into a buffer it shares with guid, guid frames
+# the window and sends the pointer and keyboard events back. The kernel knows nothing about windows.
+import gdev
+import ipc
+import fsclient
+import io
+import json
+import gui
+import gfx
+import guiplus as gp
+import proc
+import vfs
+import wm
+import psys
+import urtc as rtc
+import clockfmt
+import vt
+import vtterm
+import sslcore
+import sys as lang
+import uinput
+import mediaui
+
+func log(s):
+    print("[guid] " .. s)
+    io.flush()
+
+# the display: the GPU server (gpud, a VirtIO-GPU) if the machine has one, else the kernel's framebuffer
+let gpu = nil
+let lay_on = false                # the GPU composes the desktop from layers (a picture of its own for each window): VirGL 3D
+let lay = {}                      # layer id -> {canvas, va, w, h}
+let lay_frames = {}               # layer id of a window -> its Frame
+let lay_ids = []                  # the keys of lay_frames
+let lay_was = false               # the last picture was drawn through the layers
+let lay_next = 10
+let lay_sig = ""
+let lay_stale = true              # every layer must be drawn again (the desktop was drawn the old way for a while)
+let vid_views = []                # the video players' views that the GPU draws as layers of their own
+let lay_shadow = true             # the GPU draws the effects: a soft shadow under each window, inactive windows a little translucent, animations
+let lay_anim = {}                 # layer id of a window -> the animation it plays {t0, dur, from, to, a0, a1, kind}
+let lay_last = {}                 # layer id -> [visible, state, x, y, w, h] as of the last stack
+let lay_ghosts = []               # windows that were closed and fade out: {id, rect, t0}
+let lay_busy = false              # an animation is running (the frame tick stays at 20 ms)
+let programs = {}                 # the openers of the programs by their menu label
+let lay_testwin = nil
+let lay_tick = 0
+let lay_t0 = 0                    # when the last layered picture was started
+let lay_prev = 0                  # and the one before (the pictures of an animation come this far apart)
+let lay_cycle = 0                 # the step of the animation test
+let lay_force = false             # a program's own picture changed: compose again
+let held = []                     # messages that came while the GPU server was asked something
+let info = nil
+let gpu_pid = nil
+for i in range(20):
+    gpu_pid = ipc.lookup("gpu")
+    if gpu_pid != nil:
+        break
+    psys.sleep_ms(50)
+if gpu_pid != nil:
+    io.flush()
+    ipc.send(gpu_pid, "info")
+    while true:
+        let m = ipc.recv_from()
+        if m[0] != gpu_pid:
+            continue
+        let r = m[1].split("\t")
+        if r[0] == "ok":
+            let seg = ipc.shm_open(to_int(r[4]))
+            gdev.fb_use(seg[0], to_int(r[1]), to_int(r[2]), to_int(r[3]))
+            info = [to_int(r[1]), to_int(r[2])]
+            gpu = gpu_pid
+            lay_on = len(r) > 5 and r[5] == "1"
+            log("display: VirtIO-GPU through gpud")
+        else:
+            log("no GPU (" .. r[2] .. "): using the kernel framebuffer")
+        break
+if info == nil:
+    info = gdev.fb_map()
+if info == nil:
+    log("no framebuffer")
+    psys.exit(1)
+let W = info[0]
+let H = info[1]
+log("screen " .. to_string(W) .. "x" .. to_string(H))
+
+let fs = vfs.FS()
+let kernel = proc.Kernel(fs)
+let shell = proc.Shell(kernel)
+fs.mkdir("/home/user", true)
+fs.mkdir("/etc", true)
+fs.write("/etc/motd", "Welcome to Sprint OS.\nEverything you see - the drivers, the shell and this desktop - is written in Sprint.")
+fs.write("/home/user/hello.txt", "Hello, world!")
+fs.chdir("/home/user")
+
+func hw_uname(sys, args):
+    sys.print("SprintOS 0.2 x86_64 (Sprint " .. sys_version() .. ")")
+
+func sys_version():
+    return lang.version
+
+func hw_free(sys, args):
+    let m = gdev.mem_info()
+    sys.print("total " .. to_string(m[0] // 1048576) .. " MiB, free " .. to_string(m[1] // 1048576) .. " MiB")
+
+func hw_uptime(sys, args):
+    sys.print("up " .. to_string(psys.ms() // 1000) .. " s")
+
+func hw_date(sys, args):
+    sys.print(rtc.date_text())
+
+func hw_poweroff(sys, args):
+    log("poweroff")
+    gdev.poweroff()
+
+func hw_reboot(sys, args):
+    log("reboot")
+    gdev.reboot()
+
+func hw_motd(sys, args):
+    for l in fs.read("/etc/motd").split("\n"):
+        sys.print(l)
+
+shell.install("uname", hw_uname)
+shell.install("free", hw_free)
+shell.install("uptime", hw_uptime)
+shell.install("date", hw_date)
+shell.install("poweroff", hw_poweroff)
+shell.install("reboot", hw_reboot)
+shell.install("motd", hw_motd)
+
+# the disk: the file system server (fsd) is another process; these commands talk to it over messages
+let disk = nil
+func disk_conn():
+    if disk == nil:
+        disk = fsclient.connect(1500)
+    return disk
+
+func disk_path(args, i, default):
+    return args[i] if len(args) > i else default
+
+func hw_dls(sys, args):
+    try:
+        for e in disk_conn().listdir(disk_path(args, 0, "/")):
+            sys.print(("d " if e.kind == "dir" else "- ") .. to_string(e.size) .. "\t" .. e.name)
+    catch e:
+        sys.print("dls: " .. e.message)
+
+func hw_dcat(sys, args):
+    try:
+        for l in disk_conn().read_file(disk_path(args, 0, "/")).split("\n"):
+            sys.print(l)
+    catch e:
+        sys.print("dcat: " .. e.message)
+
+func hw_dput(sys, args):
+    if len(args) < 2:
+        sys.print("usage: dput PATH TEXT...")
+        return nil
+    try:
+        disk_conn().write_file(args[0], args.slice(1, len(args)).join(" ") .. "\n")
+        disk_conn().sync()
+        sys.print("wrote " .. args[0])
+    catch e:
+        sys.print("dput: " .. e.message)
+
+shell.install("dls", hw_dls)
+shell.install("dcat", hw_dcat)
+shell.install("dput", hw_dput)
+
+# ---- settings read before the desktop exists: the UI scale decides its size ------------------------------------------------------
+# The settings are one JSON object kept on the disk (/etc/sprintos.json, through fsd); a missing or broken file leaves the defaults.
+const SETTINGS_PATH = "/etc/sprintos.json"
+const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c], ["Forest", 0x10331f, 0x4f9d5d], ["Graphite", 0x20232a, 0x4a5060]]
+const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
+# keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
+const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
+let settings = {theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+
+func load_settings():
+    try:
+        let v = json.parse(disk_conn().read_file(SETTINGS_PATH))
+        if type(v) == "table":
+            if "theme" in v and (v.theme == "dark" or v.theme == "light"):
+                settings.theme = v.theme
+            if "wallpaper" in v and type(v.wallpaper) == "int" and v.wallpaper >= 0 and v.wallpaper < len(WALLPAPERS):
+                settings.wallpaper = v.wallpaper
+            if "scale" in v and type(v.scale) == "int" and v.scale >= 0 and v.scale <= 4:
+                settings.scale = v.scale
+            if "tz" in v and type(v.tz) == "int" and v.tz >= -12 and v.tz <= 14:
+                settings.tz = v.tz
+            if "h24" in v and type(v.h24) == "bool":
+                settings.h24 = v.h24
+            if "animtest" in v and v.animtest == true:
+                settings.animtest = true               # a test aid: the desktop minimises, restores and maximises its top window by itself
+            if "dragtest" in v and v.dragtest == true:
+                settings.dragtest = true               # a test aid: the top window is moved by the desktop itself once a second
+            if "debug" in v and (v.debug == "beat" or v.debug == "prof"):
+                settings.debug = v.debug
+            elif "debug" in v and v.debug == true:
+                settings.debug = true                  # a test aid: the screens of the terminal windows are written to the log
+            if "mc" in v and type(v.mc) == "bool":
+                settings.mc = v.mc                       # the second pointer (arrow keys move it, a modifier key clicks)
+            if "mc_step" in v and type(v.mc_step) == "int" and v.mc_step >= 1 and v.mc_step <= 64:
+                settings.mc_step = v.mc_step
+            if "mc_left" in v and v.mc_left in MC_KEYS:
+                settings.mc_left = v.mc_left
+            if "mc_right" in v and v.mc_right in MC_KEYS:
+                settings.mc_right = v.mc_right
+            if "volume" in v and type(v.volume) == "int" and v.volume >= 0 and v.volume <= 100:
+                settings.volume = v.volume
+            if "mute" in v and type(v.mute) == "bool":
+                settings.mute = v.mute
+            if "speed" in v and type(v.speed) == "int" and v.speed >= 1 and v.speed <= 4:
+                settings.speed = v.speed
+            if "dbl" in v and type(v.dbl) == "int" and v.dbl >= 150 and v.dbl <= 900:
+                settings.dbl = v.dbl
+            if "open" in v and type(v.open) == "string":
+                settings.open = v.open
+            if "autostart" in v and type(v.autostart) == "string":
+                settings.autostart = v.autostart       # a program (by its menu label) opened when the desktop is up
+            log("settings loaded: " .. json.stringify(settings))
+    catch e:
+        log("settings: defaults (" .. e.message .. ")")
+load_settings()
+
+# The desktop is drawn at W/S x H/S and shown S times larger (every pixel S x S): text, menus, icons and windows all grow by the same whole number.
+# Automatic: 2 on a screen 1200 or more pixels wide, 1 below.
+let S = settings.scale if settings.scale >= 1 else (2 if W >= 1200 else 1)
+log("UI scale " .. to_string(S) .. " (logical screen " .. to_string(W // S) .. "x" .. to_string(H // S) .. ")")
+
+let desk = wm.Desktop(W // S, H // S)
+desk.show_cursor = false          # the pointer is drawn by hw, straight onto the framebuffer
+
+func take_autoopen():                  # settings.open: a file the first media window opens by itself (a test aid)
+    let v = settings.open
+    settings.open = ""
+    return v
+
+let audio_pid_cache = nil
+func audio_pid():
+    if audio_pid_cache == nil:
+        audio_pid_cache = ipc.lookup("audio")
+    return audio_pid_cache
+
+let media_ui = mediaui.install({video_view: (w, h) => make_video_view(w, h), video_size: (v, w, h) => video_size(v, w, h), video_frame: (v, sg, off) => video_frame(v, sg, off), desk: desk, log: s => log(s), place: () => place(), disk: () => disk_conn(), autoopen: () => take_autoopen()})
+
+# ---- the second pointer -----------------------------------------------------------------------------------------------------------
+# Arrow keys move a second pointer, drawn on the desktop; a click key (settings: Alt for the left button, Fn for the right) presses a mouse button AT the second
+# pointer while it is held, so holding it and moving drags. The real pointer, with its own buttons, goes on working. F9 turns the mode on and off.
+func imax(a, b):
+    return a if a > b else b
+func imin(a, b):
+    return a if a < b else b
+
+let mc = {x: 0, y: 0, shown: nil, held: {}, nheld: 0, dirty: false, last_ms: -10000, last_btn: 0, last_x: 0, last_y: 0, count: 0}
+func mc_reset():
+    mc.held = {}
+    mc.nheld = 0
+    if mc.shown != nil:
+        desk.add_damage(mc.shown[0], mc.shown[1], mc.shown[2], mc.shown[3])
+        mc.shown = nil
+    mc.dirty = true
+    if settings.mc and mc.x == 0 and mc.y == 0:
+        mc.x = desk.width // 2
+        mc.y = desk.height // 2
+
+func mc_matches(name, which):                      # does the modifier key `name` act as the click key `which` ("Alt", "Fn" ...)?
+    return name == which or (which == "Fn" and name == "AltGr")
+
+func mc_button_event(kind, button):
+    let ev = {type: kind, x: mc.x, y: mc.y, button: button, mods: ""}
+    if kind == "mouse_down":
+        let now = psys.ms()                            # two presses close together at one place are a double click
+        if button == mc.last_btn and now - mc.last_ms < 400 and mc.last_x == mc.x and mc.last_y == mc.y:
+            mc.count += 1
+        else:
+            mc.count = 1
+        mc.last_ms = now
+        mc.last_btn = button
+        mc.last_x = mc.x
+        mc.last_y = mc.y
+        ev.clicks = mc.count
+    return ev
+
+# an input event of the real devices: true when the second pointer used it up
+func mc_filter(e, out):
+    if e.type == "key" and e.key == "F9":
+        settings.mc = not settings.mc
+        mc_reset()
+        save_settings()
+        return true
+    if not settings.mc:
+        return false
+    if e.type == "modkey":
+        for pair in [[settings.mc_left, 1], [settings.mc_right, 3]]:
+            if pair[0] != "None" and mc_matches(e.name, pair[0]):
+                if e.down and not (pair[1] in mc.held):
+                    log("second pointer: button " .. to_string(pair[1]) .. " at " .. to_string(mc.x) .. "," .. to_string(mc.y))
+                    mc.held[pair[1]] = true
+                    mc.nheld += 1
+                    mc.dirty = true
+                    out.append({type: "mouse_move", x: mc.x, y: mc.y})
+                    out.append(mc_button_event("mouse_down", pair[1]))
+                elif not e.down and (pair[1] in mc.held):
+                    mc.held[pair[1]] = nil
+                    mc.nheld -= 1
+                    mc.dirty = true
+                    out.append(mc_button_event("mouse_up", pair[1]))
+                return true
+        return true if e.name == "Alt" or e.name == "AltGr" else false      # (not handed on as a key: it only changed the modifiers)
+    if e.type == "key":
+        let name = e.key
+        let big = false
+        for pre in ["Alt+", "Ctrl+", "Shift+"]:
+            while name.starts_with(pre):
+                if pre == "Shift+":
+                    big = true
+                name = name.slice(len(pre), len(name))
+        let step = settings.mc_step * (8 if big else 1)
+        let dx = 0
+        let dy = 0
+        if name == "Left":
+            dx = -step
+        elif name == "Right":
+            dx = step
+        elif name == "Up":
+            dy = -step
+        elif name == "Down":
+            dy = step
+        else:
+            return false
+        mc.x = imax(0, imin(desk.width - 1, mc.x + dx))
+        mc.y = imax(0, imin(desk.height - 1, mc.y + dy))
+        mc.dirty = true
+        out.append({type: "mouse_move", x: mc.x, y: mc.y})
+        return true
+    return false
+
+# draw the second pointer over what the desktop just drew (the area it left has been marked stale, so the desktop paints over it first)
+func mc_draw():
+    if not settings.mc:
+        return nil
+    let c = desk.canvas
+    gui.draw_cursor(c, "arrow", mc.x, mc.y)
+    c.fill_rect(mc.x + 11, mc.y + 13, 7, 7, 0xFF8800 if mc.nheld == 0 else 0xFFEE22)
+    mc.shown = [mc.x - 2, mc.y - 2, mc.x + 22, mc.y + 26]
+
+# ---- applications ------------------------------------------------------------------------------
+let win_n = 0
+func place():
+    win_n += 1
+    return [40 + (win_n % 6) * 28, 30 + (win_n % 6) * 24]
+
+func func_log_cmd(line, out):
+    log("$ " .. line .. " => " .. out.replace("\n", "|"))
+
+func open_terminal(ic = nil):
+    let p = place()
+    let term = wm.Terminal(shell, 520, 300)
+    term.print_line("Welcome to Sprint OS - type help")
+    term.on_command = func_log_cmd
+    desk.open_window("Terminal", p[0], p[1], 540, 330, term)
+    log("open Terminal")
+    return term
+
+func open_notes(ic = nil, path = "/home/user/hello.txt"):
+    let p = place()
+    let ta = gui.textarea(fs.read(path) if fs.is_file(path) else "", 12)
+    ta.set_flex(1)
+    let status = gui.label(path)
+    func save(b):
+        fs.write(path, ta.text)
+        status.set_text("saved " .. path)
+        log("saved " .. path)
+    let box = gui.column([gui.row([gui.button("Save", save), status], 6, 0), ta], 4, 4)
+    desk.open_window("Notes", p[0], p[1], 460, 300, box)
+    log("open Notes")
+
+func open_files(ic = nil):
+    let p = place()
+    let cwd = "/home/user"
+    let list = gui.listbox([], nil, 14)
+    list.set_flex(1)
+    let path_label = gui.label(cwd)
+    func refresh():
+        let names = fs.ls(cwd)
+        let items = []
+        if cwd != "/":
+            items.append("..")
+        for n in names:
+            items.append(n .. ("/" if fs.is_dir(vfs.join(cwd, n)) else ""))
+        list.items = items
+        list.selected = -1
+        list.dirty()
+        path_label.set_text(cwd)
+    func activate(l):
+        let name = l.items[l.selected]
+        if name == "..":
+            cwd = vfs.dirname(cwd)
+        elif name.ends_with("/"):
+            cwd = vfs.join(cwd, name.slice(0, len(name) - 1))
+        else:
+            open_notes(nil, vfs.join(cwd, name))
+        refresh()
+    list.on_select = activate
+    # right click on a file or folder: open, copy its path, delete; anywhere: new file / new folder
+    func row_name(l):
+        let i = l.top + (l.app.ctx_y - l.abs_y() - 2) // 10
+        if i < 0 or i >= len(l.items) or l.items[i] == "..":
+            return nil
+        let n = l.items[i]
+        return n.slice(0, len(n) - 1) if n.ends_with("/") else n
+    func unique(base):
+        let n = base
+        let k = 1
+        while fs.exists(vfs.join(cwd, n)):
+            k += 1
+            n = base .. " (" .. to_string(k) .. ")"
+        return n
+    func open_path(path):
+        if fs.is_dir(path):
+            cwd = path
+            refresh()
+        else:
+            open_notes(nil, path)
+    func set_clip(a, text):
+        a.clipboard = text
+    func delete_path(path):
+        fs.rm(path, true)
+        log("deleted " .. path)
+        refresh()
+    func new_entry(name, folder):
+        if folder:
+            fs.mkdir(vfs.join(cwd, name))
+        else:
+            fs.write(vfs.join(cwd, name), "")
+        log("created " .. vfs.join(cwd, name))
+        refresh()
+    func file_menu(l):
+        let name = row_name(l)
+        let es = []
+        if name != nil:
+            let path = vfs.join(cwd, name)
+            es.append(["Open", a => open_path(path)])
+            es.append(["Copy path", a => set_clip(a, path)])
+            es.append(["Delete", a => delete_path(path)])
+            es.append("-")
+        es.append(["New file", a => new_entry(unique("untitled.txt"), false)])
+        es.append(["New folder", a => new_entry(unique("New folder"), true)])
+        return es
+    list.context = file_menu
+    refresh()
+    desk.open_window("Files", p[0], p[1], 300, 280, gui.column([path_label, list], 4, 4))
+    log("open Files")
+
+func open_monitor(ic = nil):
+    let p = place()
+    let up = gui.label("")
+    let mem = gui.label("")
+    let bar = gui.progress(0, 100)
+    let procs = gui.label("")
+    let hist = []
+    let ch = gp.chart("area", [{name: "free MiB", values: [0, 0]}], [], 280, 110)
+    let box = gui.column([up, mem, bar, procs, ch], 4, 6)
+    let f = desk.open_window("System", p[0], p[1], 310, 270, box)
+    func update():
+        let m = gdev.mem_info()
+        let used = (m[0] - m[1]) * 100 // m[0]
+        up.set_text("uptime " .. to_string(psys.ms() // 1000) .. " s    " .. rtc.date_text())
+        mem.set_text("memory " .. to_string((m[0] - m[1]) // 1048576) .. " / " .. to_string(m[0] // 1048576) .. " MiB")
+        bar.set_value(used)
+        procs.set_text("processes " .. to_string(len(kernel.ps())))
+        hist.append(m[1] // 1048576)
+        if len(hist) > 40:
+            hist.remove_at(0)
+        if len(hist) >= 2:
+            ch.set_series([{name: "free MiB", values: hist.copy()}])
+    update()
+    func tick(a):
+        if desk.wins.contains(f):
+            update()
+    desk.every(1000, tick)
+    log("open System")
+
+func open_paint(ic = nil):
+    let p = place()
+    let color = 0x1e90ff
+    let down = false
+    let last = [0, 0]
+    func on_ptr(v, kind, x, y, button):
+        if kind == "down":
+            down = true
+            last = [x, y]
+            v.canvas.fill_circle(x, y, 2, color)
+        elif kind == "move" and down:
+            v.canvas.line(last[0], last[1], x, y, color)
+            v.canvas.fill_circle(x, y, 2, color)
+            last = [x, y]
+        elif kind == "up":
+            down = false
+        v.dirty()
+    let view = gp.canvas_view(300, 200, nil, 0xffffff)
+    view.on_pointer = on_ptr
+    func pick(w):
+        color = w.color()
+    func wipe(b):
+        view.clear()
+        view.dirty()
+    let picker = gp.color_picker(color, pick)
+    let clear = gui.button("Clear", wipe)
+    desk.open_window("Paint", p[0], p[1], 330, 450, gui.column([view, picker, clear], 4, 4))
+    log("open Paint")
+
+func open_calendar(ic = nil):
+    let p = place()
+    let t = rtc.now()
+    desk.open_window("Calendar", p[0], p[1], 230, 220, gp.calendar(t[0], t[1], t[2]))
+    log("open Calendar")
+
+func open_calculator(ic = nil):
+    let p = place()
+    let state = {acc: 0.0, cur: "0", op: "", fresh: true}
+    let disp = gui.label("0", 2)
+    func show_cur():
+        disp.set_text(state.cur)
+    func apply():
+        let b = to_float(state.cur)
+        if state.op == "+":
+            state.acc = state.acc + b
+        elif state.op == "-":
+            state.acc = state.acc - b
+        elif state.op == "*":
+            state.acc = state.acc * b
+        elif state.op == "/":
+            state.acc = state.acc / b if b != 0.0 else 0.0
+        else:
+            state.acc = b
+    func fmt(v):
+        let t = to_string(v)
+        if t.ends_with(".0"):
+            t = t.slice(0, len(t) - 2)
+        return t
+    func press(k):
+        if k == "C":
+            state.acc = 0.0
+            state.cur = "0"
+            state.op = ""
+            state.fresh = true
+        elif k == "+" or k == "-" or k == "*" or k == "/" or k == "=":
+            if not state.fresh or state.op == "":
+                apply()
+            state.cur = fmt(state.acc)
+            state.op = "" if k == "=" else k
+            state.fresh = true
+        elif k == ".":
+            if state.fresh:
+                state.cur = "0."
+                state.fresh = false
+            elif not ("." in state.cur):
+                state.cur = state.cur .. "."
+        else:
+            if state.fresh or state.cur == "0":
+                state.cur = k
+            else:
+                state.cur = state.cur .. k
+            state.fresh = false
+        show_cur()
+    let btns = []
+    for k in ["7", "8", "9", "/", "4", "5", "6", "*", "1", "2", "3", "-", "0", ".", "=", "+"]:
+        let key = k
+        btns.append(gui.button(key, w => press(key)))
+    btns.append(gui.button("C", w => press("C")))
+    desk.open_window("Calculator", p[0], p[1], 200, 240, gui.column([disp, gui.grid(4, btns, 4, 4)], 4, 8))
+    log("open Calculator")
+
+func open_about(ic = nil):
+    let p = place()
+    let txt = gui.label("Sprint OS\n\nThe kernel, the drivers and this desktop\nare written in Sprint; the desktop runs\nin ring 3 as its own Sprint VM.", 1, 0)
+    desk.open_window("About", p[0], p[1], 260, 140, gui.column([txt], 4, 8))
+    log("open About")
+
+
+# ---- windows of other processes (the GUI protocol) ---------------------------------------------------------
+# A client process draws into a shared buffer; this widget shows a copy of it and turns its own events into messages for the client.
+class RemoteView extends gui.Widget:
+    let win = nil
+    override func init(self, win):
+        super(0, 0, win.w, win.h)
+        self.win = win
+        self.focusable = true
+    override func draw_self(self, c, ax, ay):
+        c.blit(self.win.canvas, ax, ay)
+    func ptr(self, kind, px, py, button):
+        send_event(self.win, "ptr\t" .. kind .. "\t" .. to_string(px - self.abs_x()) .. "\t" .. to_string(py - self.abs_y()) .. "\t" .. to_string(button))
+    override func on_mouse_down(self, px, py, button):
+        self.pressed = true
+        self.ptr("down", px, py, button)
+    override func on_drag(self, px, py):
+        if self.pressed:
+            self.ptr("move", px, py, 1)
+    override func on_mouse_up(self, px, py, button, inside):
+        if self.pressed:
+            self.pressed = false
+            self.ptr("up", px, py, button)
+    override func on_key(self, k):
+        send_event(self.win, "key\t" .. k)
+    override func on_text(self, s):
+        send_event(self.win, "text\t" .. s)
+
+let remote = {}        # window id -> {id, pid, w, h, canvas, seg, view, frame}
+let next_win = 1
+
+func send_event(win, text):
+    ipc.send(win.pid, "ev\t" .. to_string(win.id) .. "\t" .. text)
+
+func remote_open(src, q):
+    let w = to_int(q[2])
+    let h = to_int(q[3])
+    if w < 8 or h < 8 or w > 2000 or h > 2000:
+        return "err\tEINVAL\tbad window size"
+    let seg = ipc.shm_open(to_int(q[4]))
+    if seg[1] < w * h * 4:
+        return "err\tEINVAL\tbuffer too small"
+    let win = {id: next_win, pid: src, w: w, h: h, canvas: gfx.canvas(w, h, 0x000000), seg: seg, view: nil, frame: nil}
+    next_win += 1
+    ipc.shm_to_canvas(seg[0], win.canvas)
+    win.view = RemoteView(win)
+    let p = place()
+    win.frame = desk.open_window(q[1], p[0], p[1], w + 12, h + 34, win.view)
+    func closed(f):
+        send_event(win, "close")
+        ipc.shm_close(seg[0])
+        remote[to_string(win.id)] = nil
+        log("window " .. to_string(win.id) .. " closed")
+        return true
+    win.frame.on_close = closed
+    remote[to_string(win.id)] = win
+    log("window " .. to_string(win.id) .. " of pid " .. to_string(src) .. " opened (" .. to_string(w) .. "x" .. to_string(h) .. ")")
+    return "ok\t" .. to_string(win.id)
+
+# one message from a client; the answer for requests that have one
+func serve(src, text):
+    let q = text.split("\t")
+    if q[0] == "open":
+        ipc.send(src, remote_open(src, q))
+        return nil
+    let win = remote[q[1]] if len(q) > 1 and q[1] in remote else nil
+    if win == nil or win.pid != src:
+        return nil
+    if q[0] == "present":
+        ipc.shm_to_canvas(win.seg[0], win.canvas)
+        win.view.dirty()
+    elif q[0] == "title":
+        win.frame.title = q[2]
+        desk.redraw()
+    elif q[0] == "close":
+        ipc.shm_close(win.seg[0])
+        remote[q[1]] = nil
+        desk.close_frame(win.frame)
+
+func pump_clients():
+    while true:
+        let m = ipc.recv_from(false)
+        if m == nil:
+            return nil
+        serve(m[0], m[1])
+
+func open_demo(ic = nil):
+    log("open Demo")
+    psys.spawn("gdemo")
+
+func open_explorer(ic = nil):
+    log("open Explorer")
+    psys.spawn("filemgr")
+# ---- settings, the Start menu and the desktop menu ----------------------------------------------------------------------------
+func apply_settings():
+    gui.set_theme(settings.theme)
+    let w = WALLPAPERS[settings.wallpaper]
+    desk.set_wallpaper(w[1], w[2])
+
+let input_pid = nil
+func apply_sound():
+    let a = audio_pid()
+    if a != nil:
+        ipc.send(a, "volume\t" .. to_string(settings.volume) .. "\t" .. ("1" if settings.mute else "0"))
+
+func apply_input():
+    if input_pid != nil:
+        ipc.send(input_pid, "speed\t" .. to_string(settings.speed))
+        ipc.send(input_pid, "dbl\t" .. to_string(settings.dbl))
+
+func save_settings():
+    try:
+        try:
+            disk_conn().mkdir("/etc")                  # (a new disk has no /etc yet; an existing one answers EEXIST)
+        catch e:
+            pass
+        disk_conn().write_file(SETTINGS_PATH, json.stringify(settings) .. "\n")
+        disk_conn().sync()
+        log("settings saved: " .. json.stringify(settings))
+    catch e:
+        log("settings not saved: " .. e.message)
+
+func show_clock():
+    desk.set_clock(clockfmt.clock(rtc.now(), settings.tz, settings.h24))
+
+func open_settings(ic = nil):
+    let p = place()
+    func on_theme(w):
+        settings.theme = "dark" if w.selected == 0 else "light"
+        apply_settings()
+        save_settings()
+    func on_wall(w):
+        settings.wallpaper = w.selected
+        apply_settings()
+        save_settings()
+    func on_scale(w):
+        settings.scale = w.selected                  # 0 auto, 1..3 = 1x..3x
+        save_settings()
+        log("UI scale " .. to_string(settings.scale) .. " takes effect at the next start")
+    func on_h24(w):
+        settings.h24 = w.checked
+        show_clock()
+        save_settings()
+    func on_tz(w):
+        settings.tz = w.value
+        show_clock()
+        save_settings()
+    let names = []
+    for w in WALLPAPERS:
+        names.append(w[0])
+    let mem = gdev.mem_info()
+    let look = gui.column([gui.label("Theme"), gui.radio(["Dark", "Light"], 0 if settings.theme == "dark" else 1, on_theme),
+                           gui.label("Desktop background"), gui.dropdown(names, settings.wallpaper, on_wall)], 4, 8)
+    let display = gui.column([gui.label("Size of everything (next start)"), gui.radio(["Automatic", "1x", "2x", "3x"], settings.scale if settings.scale <= 3 else 0, on_scale),
+                              gui.separator(),
+                              gui.label("Screen " .. to_string(W) .. "x" .. to_string(H) .. ", drawn at " .. to_string(W // S) .. "x" .. to_string(H // S) .. " (x" .. to_string(S) .. ")", 1, 0),
+                              gui.label("Display: " .. ("VirtIO-GPU" if gpu != nil else "framebuffer"), 1, 0)], 4, 8)
+    let time = gui.column([gui.checkbox("24-hour clock", settings.h24, on_h24), gui.label("Hours from UTC (the clock chip keeps UTC)"),
+                           gui.spinner(settings.tz, -12, 14, 1, on_tz), gui.separator(), gui.label("Now: " .. rtc.date_text() .. " UTC", 1, 0)], 4, 8)
+    let about = gui.column([gui.label("Sprint OS", 2), gui.label("Sprint " .. lang.version, 1, 0), gui.label("Memory " .. to_string(mem[0] // 1048576) .. " MiB, free " .. to_string(mem[1] // 1048576) .. " MiB", 1, 0),
+                            gui.label("Up " .. to_string(psys.ms() // 1000) .. " s", 1, 0), gui.label("The kernel, the drivers and this desktop are written in Sprint.", 1, 0)], 4, 8)
+    func on_mc(w):
+        settings.mc = w.checked
+        mc_reset()
+        save_settings()
+    func on_mc_step(w):
+        settings.mc_step = w.value
+        save_settings()
+    func on_mc_left(w):
+        settings.mc_left = MC_KEYS[w.selected]
+        save_settings()
+    func on_mc_right(w):
+        settings.mc_right = MC_KEYS[w.selected]
+        save_settings()
+    let pointer = gui.column([gui.checkbox("Second pointer (F9 turns it on and off)", settings.mc, on_mc),
+                              gui.label("Arrow keys move it (Shift: eight times as far); holding a click key presses, letting go releases: hold and move to drag.", 1, 0),
+                              gui.label("Distance of one arrow key press (pixels)"), gui.spinner(settings.mc_step, 1, 64, 1, on_mc_step),
+                              gui.label("Left click key"), gui.dropdown(MC_KEYS, MC_KEYS.index_of(settings.mc_left), on_mc_left),
+                              gui.label("Right click key"), gui.dropdown(MC_KEYS, MC_KEYS.index_of(settings.mc_right), on_mc_right)], 4, 8)
+    func on_volume(w):
+        settings.volume = w.value
+        apply_sound()
+        save_settings()
+    func on_mute(w):
+        settings.mute = w.checked
+        apply_sound()
+        save_settings()
+    func on_speed(w):
+        settings.speed = w.selected + 1
+        apply_input()
+        save_settings()
+    func on_dbl(w):
+        settings.dbl = w.value
+        apply_input()
+        save_settings()
+    func on_autostart(w):
+        settings.autostart = "" if w.selected == 0 else AUTOSTARTS[w.selected]
+        save_settings()
+    let sound = gui.column([gui.label("Volume"), gui.slider(0, 100, settings.volume, on_volume), gui.checkbox("Mute", settings.mute, on_mute),
+                            gui.label("Sound card: " .. ("AC'97 (audiod)" if audio_pid() != nil else "none"), 1, 0)], 4, 8)
+    let mouse = gui.column([gui.label("Pointer speed"), gui.radio(["Slow", "Normal", "Fast", "Very fast"], settings.speed - 1, on_speed),
+                            gui.label("Double click time (ms)"), gui.spinner(settings.dbl, 150, 900, 50, on_dbl), gui.separator(),
+                            gui.label("The second pointer is on the Pointer tab.", 1, 0)], 4, 8)
+    let startup = gui.column([gui.label("Open at start"), gui.dropdown(AUTOSTARTS, AUTOSTARTS.index_of(settings.autostart) if settings.autostart in AUTOSTARTS else 0, on_autostart),
+                              gui.label("The program opens by itself when the desktop is up.", 1, 0)], 4, 8)
+    desk.open_window("Settings", p[0], p[1], 460, 340, gui.tabs(["Appearance", "Display", "Sound", "Mouse", "Pointer", "Startup", "Time", "System"], [look, display, sound, mouse, pointer, startup, time, about]))
+    log("open Settings")
+
+func power_off(app):
+    log("poweroff")
+    gdev.poweroff()
+
+func restart(app):
+    log("reboot")
+    gdev.reboot()
+
+# ---- the Shell: a Linux program (dash ...) on a pseudo terminal, in a window ---------------------------------------------------------------------
+# The Linux layer (netd + linuxd) starts the first time a Shell is opened. Each window is a session: linuxd runs the program with a pseudo terminal's slave as its stdin / stdout /
+# stderr ("ptyrun"), sends what it writes as "pty_out <n> <hex>" and the end as "pty_hup <n>"; the keys typed go back as "ptyin", a changed window as "ptysize".
+let linux_pid = nil
+let ptys = {}                   # pty number -> session
+let pty_waiting = []            # sessions waiting for the answer to their "ptyrun", oldest first
+const SHELLS = ["/usr/bin/dash", "/bin/dash", "/bin/sh", "/usr/bin/bash", "/bin/bash", "/usr/bin/sh"]
+
+func linux_service():
+    if linux_pid != nil:
+        return linux_pid
+    linux_pid = ipc.lookup("linux")
+    if linux_pid == nil:
+        log("starting the Linux layer")
+        if ipc.lookup("net") == nil:
+            psys.spawn("netd")
+            for i in range(200):
+                if ipc.lookup("net") != nil:
+                    break
+                psys.sleep_ms(20)
+        psys.spawn("linuxd")
+        for i in range(400):
+            linux_pid = ipc.lookup("linux")
+            if linux_pid != nil:
+                break
+            psys.sleep_ms(20)
+    if linux_pid != nil and settings.debug:
+        ipc.send(linux_pid, "verbose\t" .. (settings.debug if type(settings.debug) == "string" else "true"))        # "beat" / "prof" pick a profile; (a test aid: the Linux layer logs what it does; its "ok" answer is ignored)
+    return linux_pid
+
+func find_shell():
+    for p in SHELLS:
+        try:
+            if disk_conn().exists(p):
+                return p
+        catch e:
+            pass
+    return nil
+
+func hex_of(b):
+    return sslcore.hex(sslcore.from_str(b) if type(b) == "string" else b)
+
+func open_shell(ic = nil):
+    let p = place()
+    let sh = find_shell()
+    if sh == nil:
+        let msg = gui.label("No Linux shell on the disk.\nInstall a Linux pack (C-OS Apps) first.", 1, 0)
+        desk.open_window("Shell", p[0], p[1], 300, 100, gui.column([msg], 4, 8))
+        log("open Shell: no shell found")
+        return nil
+    let svc = linux_service()
+    if svc == nil:
+        log("open Shell: the Linux layer did not start")
+        return nil
+    let ses = {n: -1, queue: [], term: nil, frame: nil, last: ""}
+    func send(b):
+        let h = hex_of(b)
+        if ses.n < 0:
+            ses.queue.append(h)
+        else:
+            ipc.send(svc, "ptyin\t" .. to_string(ses.n) .. "\t" .. h)
+    func resized(c, r):
+        if ses.n >= 0:
+            ipc.send(svc, "ptysize\t" .. to_string(ses.n) .. "\t" .. to_string(r) .. "\t" .. to_string(c))
+    let term = vtterm.PtyTerminal(520, 300, send, resized)
+    ses.term = term
+    func closing(f):
+        if ses.n >= 0:
+            ipc.send(svc, "ptyclose\t" .. to_string(ses.n))
+            ptys[ses.n] = nil
+        else:
+            pty_waiting = pty_waiting.filter(x => x != ses)
+        term.close()
+        return true
+    ses.frame = desk.open_window("Shell", p[0], p[1], 540, 330, term)
+    ses.frame.on_close = closing
+    desk.set_focus(term)                       # typing goes to the program at once
+    let env = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/root", "TERM=xterm-256color", "LANG=C.UTF-8", "SHELL=" .. sh, "PS1=sprint$ ",
+               "COLUMNS=" .. to_string(term.cols), "LINES=" .. to_string(term.rows)]
+    pty_waiting.append(ses)
+    ipc.send(svc, "ptyrun\t" .. to_string(term.rows) .. "\t" .. to_string(term.cols) .. "\t/\t" .. sh .. "\t" .. sh .. "\x1f-i\t" .. env.join("\x1f"))
+    log("open Shell: " .. sh)
+
+# messages from the Linux layer
+func linux_message(text):
+    let q = text.split("\t")
+    if q[0] == "shmseg":
+        xdisplay_message(q)
+    elif q[0] == "ok" and len(q) > 2:
+        if len(pty_waiting) > 0:
+            let ses = pty_waiting[0]
+            pty_waiting.remove_at(0)
+            ses.n = to_int(q[1])
+            ptys[ses.n] = ses
+            for h in ses.queue:
+                ipc.send(linux_pid, "ptyin\t" .. q[1] .. "\t" .. h)
+            ses.queue = []
+            log("Shell is pty " .. q[1] .. ", pid " .. q[2])
+    elif q[0] == "err":
+        if len(pty_waiting) > 0:
+            let ses2 = pty_waiting[0]
+            pty_waiting.remove_at(0)
+            ses2.term.feed("\r\n[cannot start: " .. (q[1] if len(q) > 1 else "?") .. "]\r\n")
+            ses2.term.finished = true
+    elif q[0] == "pty_out" and len(q) > 2:
+        let ses3 = ptys[to_int(q[1])]
+        if ses3 != nil:
+            ses3.term.feed(sslcore.unhex(q[2]))
+    elif q[0] == "pty_hup":
+        let ses4 = ptys[to_int(q[1])]
+        if ses4 != nil:
+            ses4.term.finished = true
+            ses4.term.feed("\r\n[process finished]\r\n")
+
+
+# ---- the Linux display: an X server (Xvfb) in the Linux layer keeps its screen in a shared file; guid shows it in a window ----
+# /etc/xstart.sh starts the X server (-fbdir /dev/shm) and the programs; the window copies the screen (XWD header, then 32-bit pixels) every few frames.
+const XSCREEN = "/dev/shm/Xvfb_screen0"
+let xdisp = nil
+let glwins = []                 # the game windows (GLView)
+
+func be32(b, o):
+    return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]
+
+# gui key names -> X keysyms
+const XKEYS = {Enter: 0xff0d, Backspace: 0xff08, Tab: 0xff09, Escape: 0xff1b, Left: 0xff51, Up: 0xff52, Right: 0xff53, Down: 0xff54, Home: 0xff50, End: 0xff57,
+               PageUp: 0xff55, PageDown: 0xff56, Delete: 0xffff, Insert: 0xff63, Space: 0x20,
+               F1: 0xffbe, F2: 0xffbf, F3: 0xffc0, F4: 0xffc1, F5: 0xffc2, F6: 0xffc3, F7: 0xffc4, F8: 0xffc5, F9: 0xffc6, F10: 0xffc7, F11: 0xffc8, F12: 0xffc9}
+
+# sp-xinput (a Linux program on a pseudo terminal) takes one command per line; the output of its terminal is dropped
+class XSink:
+    let finished = false
+    let id = nil
+    func feed(self, b):
+        if settings.debug:
+            log("sp-xinput: " .. to_string(len(b)) .. " bytes")
+
+class XView extends gui.Widget:
+    let canvas = nil
+    let send = nil                     # function(line)
+    let lx = -1
+    let ly = -1
+    let sw = 0
+    let sh = 0
+    override func init(self, w, h, send):
+        super(0, 0, w, h)
+        self.focusable = true
+        self.send = send
+    override func draw_self(self, c, ax, ay):
+        c.fill_rect(ax, ay, self.w, self.h, 0x000000)
+        if self.canvas != nil:
+            c.blit(self.canvas, ax, ay)
+    func inside(self, x, y):
+        return self.canvas != nil and x >= 0 and y >= 0 and x < self.sw and y < self.sh
+    func move_to(self, x, y):
+        if (x != self.lx or y != self.ly) and self.inside(x, y):
+            self.lx = x
+            self.ly = y
+            if settings.debug:
+                log("X pointer " .. to_string(x) .. "," .. to_string(y))
+            self.send("m " .. to_string(x) .. " " .. to_string(y))
+    # the pointer moves without a button: the widget has no hook for it, so each frame looks where the pointer is
+    override func on_tick(self, ms):
+        if self.app != nil:
+            self.move_to(self.app.mx - self.abs_x(), self.app.my - self.abs_y())
+    override func on_mouse_down(self, px, py, button):
+        self.pressed = true
+        self.move_to(px - self.abs_x(), py - self.abs_y())
+        self.send("b " .. to_string(button) .. " 1")
+    override func on_drag(self, px, py):
+        self.move_to(px - self.abs_x(), py - self.abs_y())
+    override func on_mouse_up(self, px, py, button, inside):
+        if self.pressed:
+            self.pressed = false
+            self.move_to(px - self.abs_x(), py - self.abs_y())
+            self.send("b " .. to_string(button) .. " 0")
+    override func on_wheel(self, dy):
+        let b = 4 if dy < 0 else 5
+        self.send("b " .. to_string(b) .. " 1")
+        self.send("b " .. to_string(b) .. " 0")
+        return true
+    func tap(self, sym, mods):
+        for m in mods:
+            self.send("k " .. to_string(m) .. " 1")
+        self.send("k " .. to_string(sym) .. " 1")
+        self.send("k " .. to_string(sym) .. " 0")
+        for m in mods:
+            self.send("k " .. to_string(m) .. " 0")
+    override func on_text(self, s):
+        for cp in s.codepoints():
+            if cp >= 32 and cp < 127:
+                self.tap(cp, [])
+    override func on_key(self, k):
+        let mods = []
+        let base = k
+        let more = true
+        while more:
+            more = false
+            if base.starts_with("Ctrl+") and len(base) > 5:
+                mods.append(0xffe3)
+                base = base.slice(5, len(base))
+                more = true
+            elif base.starts_with("Alt+") and len(base) > 4:
+                mods.append(0xffe9)
+                base = base.slice(4, len(base))
+                more = true
+            elif base.starts_with("Shift+") and len(base) > 6:
+                mods.append(0xffe1)
+                base = base.slice(6, len(base))
+                more = true
+        if base in XKEYS:
+            self.tap(XKEYS[base], mods)
+        elif len(mods) > 0 and base.char_count() == 1:
+            for cp in base.codepoints():
+                self.tap(cp, mods)
+
+# Minecraft Classic (mc-classic-c, /mc and /resources on the disk): drawn by the GPU through Mesa in the Linux layer, shown in a game window
+func open_minecraft(ic = nil):
+    for v in glwins:
+        if v.frame != nil:
+            desk.activate(v.frame)
+            return nil
+    let svc = linux_service()
+    if svc == nil:
+        log("open Minecraft: the Linux layer did not start")
+        return nil
+    ipc.send(svc, "run\t/mc\t\tHOME=/root\x1fGLSHIM_WIN=/dev/shm/glwin0\x1fPATH=/usr/bin:/bin" .. ("\x1fGLSHIM_DEBUG=1\x1fGLSHIM_BEEP=1" if settings.debug else ""))
+    log("starting Minecraft")
+
+func open_xdisplay(ic = nil):
+    if xdisp != nil:
+        return nil
+    let svc = linux_service()
+    if svc == nil:
+        log("open Linux display: the Linux layer did not start")
+        return nil
+    let p = place()
+    let helper = {n: -1, queue: [], term: XSink(), frame: nil, last: "", sink: true}
+    func xsend(line):
+        let hx = hex_of(line .. "\n")
+        if helper.n < 0:
+            helper.queue.append(hx)
+        else:
+            ipc.send(svc, "ptyin\t" .. to_string(helper.n) .. "\t" .. hx)
+    let view = XView(640, 480, xsend)
+    xdisp = {view: view, seg: nil, off: 0, asked: 0, frame: nil, n: 0, w: 0, h: 0, helper: helper}
+    xdisp.frame = desk.open_window("Linux display", p[0], p[1], 652, 514, view)
+    func closing(f):
+        if helper.n >= 0:
+            ipc.send(svc, "ptyclose\t" .. to_string(helper.n))
+            ptys[helper.n] = nil
+        else:
+            pty_waiting = pty_waiting.filter(x => x != helper)
+        if xdisp.seg != nil:
+            ipc.shm_close(xdisp.seg[0])
+        xdisp = nil
+        return true
+    xdisp.frame.on_close = closing
+    ipc.send(svc, "run\t/usr/bin/dash\t/usr/bin/dash\x1f/etc/xstart.sh\tHOME=/root\x1fPATH=/usr/bin:/bin:/usr/sbin:/sbin")
+    pty_waiting.append(helper)
+    ipc.send(svc, "ptyrun\t24\t80\t/\t/usr/bin/sp-xinput\t/usr/bin/sp-xinput\tDISPLAY=:1\x1fPATH=/usr/bin:/bin")
+    log("open Linux display")
+
+# a frame tick: find the screen segment, then copy the screen into the window
+func xdisplay_tick(now):
+    let d = xdisp
+    if d == nil:
+        return nil
+    if d.seg == nil:
+        if now - d.asked >= 1000:
+            d.asked = now
+            ipc.send(linux_pid, "shmfile\t" .. XSCREEN)
+        return nil
+    d.n += 1
+    if d.n % 3 == 0:
+        ipc.shm_to_canvas(d.seg[0], d.view.canvas, d.off)
+        d.view.dirty()
+
+func xdisplay_message(q):
+    let d = xdisp
+    if d == nil or d.seg != nil:
+        return nil
+    if to_int(q[1]) == 0:
+        d.n += 1
+        if d.n % 30 == 1:
+            log("Linux display: no screen yet")
+        return nil
+    let seg = ipc.shm_open(to_int(q[1]))
+    let hdr = ipc.shm_bytes(seg[0], 0, 100)
+    let w = be32(hdr, 16)
+    let h = be32(hdr, 20)
+    let off = be32(hdr, 0) + be32(hdr, 76) * 12
+    if w < 8 or h < 8 or w > 2000 or h > 2000 or seg[1] < off + w * h * 4 or be32(hdr, 44) != 32:
+        ipc.shm_close(seg[0])                       # the file is not (yet) a screen
+        return nil
+    d.seg = seg
+    d.off = off
+    d.w = w
+    d.h = h
+    d.view.canvas = gfx.canvas(w, h, 0x000000)
+    d.view.sw = w
+    d.view.sh = h
+    d.frame.w = w + 12
+    d.frame.h = h + 34
+    d.frame.relayout()
+    desk.redraw()
+    log("Linux display " .. to_string(w) .. "x" .. to_string(h))
+
+# ---- game windows: a Linux program (mc-classic-c through tests/linux/mcgl) shares a window with guid in a file mapping /dev/shm/glwin*: the program writes its pictures (0x00RRGGBB words from byte 16384),
+# guid writes the keyboard and mouse events into a ring (64-bit fields: 0 magic, 8 width, 16 height, 24 flags (1 mouse captured, 2 closed by the program, 4 closed by the user), 32 frame counter, 40 events written, 48 events read; events of
+# four fields from 64: 1 key (scan code | extended << 8, down), 2 relative mouse (dx, dy), 3 button (0 left, 1 right, 2 middle; down), 4 wheel, 5 character, 6 pointer position)
+const GLW_PIX = 16384
+
+class GLView extends gui.Widget:
+    let seg = nil
+    let canvas = nil
+    let sw = 0
+    let sh = 0
+    let seen = -1
+    let frame = nil
+    let captured = false
+    let px = -1
+    let py = -1
+    let alive = true
+    let res = 0
+    let placed = nil
+    let flip = false
+    override func init(self, seg):
+        super(0, 0, 640, 360)
+        self.seg = seg
+        self.focusable = true
+    func put(self, t, a, b):
+        let va = self.seg[0]
+        let n = ipc.shm_get(va, 40)
+        let o = 64 + (n % 256) * 32
+        ipc.shm_set(va, o, t)
+        ipc.shm_set(va, o + 8, a)
+        ipc.shm_set(va, o + 16, b)
+        ipc.shm_set(va, 40, n + 1)
+    override func draw_self(self, c, ax, ay):
+        if self.res != 0:
+            c.fill_rect(ax, ay, self.w, self.h, 0xFF00FF)            # the colour key: the GPU shows the program's own picture here
+            return nil
+        c.fill_rect(ax, ay, self.w, self.h, 0x000000)
+        if self.canvas != nil:
+            c.blit(self.canvas, ax, ay)
+    # the program's picture is a buffer object the GPU draws under the desktop: tell gpud where
+    func place_surface(self, force):
+        let r = [self.abs_x() * S, self.abs_y() * S, self.sw * S, self.sh * S, self.res]
+        if not force and self.placed != nil and self.placed[0] == r[0] and self.placed[1] == r[1] and self.placed[2] == r[2] and self.placed[3] == r[3] and self.placed[4] == r[4]:
+            return nil
+        self.placed = r
+        if gpu != nil and not lay_on:
+            ipc.send(gpu, "surface\t" .. to_string(self.res) .. "\t" .. to_string(r[0]) .. "\t" .. to_string(r[1]) .. "\t" .. to_string(r[2]) .. "\t" .. to_string(r[3]) .. "\t" .. ("1" if self.flip else "0"))
+    func capture(self, on):
+        if on == self.captured:
+            return nil
+        self.captured = on
+        if input_pid != nil:
+            if on and self.frame != nil:
+                let x = (self.abs_x() + 4) * S
+                let y = (self.abs_y() + 4) * S
+                ipc.send(input_pid, "lock\t" .. to_string(x) .. "\t" .. to_string(y) .. "\t" .. to_string(x + (self.sw - 8) * S) .. "\t" .. to_string(y + (self.sh - 8) * S))
+            else:
+                ipc.send(input_pid, "lock\toff")
+    override func on_tick(self, ms):
+        let va = self.seg[0]
+        if ipc.shm_get(va, 0) != 0x57474C53:
+            return nil
+        let w = ipc.shm_get(va, 8)
+        let h = ipc.shm_get(va, 16)
+        if w < 8 or h < 8 or w > 2000 or h > 2000:
+            return nil
+        if self.canvas == nil or w != self.sw or h != self.sh:
+            self.canvas = gfx.canvas(w, h, 0x000000)
+            self.sw = w
+            self.sh = h
+            if self.frame != nil:
+                self.frame.w = w + 12
+                self.frame.h = h + 34
+                self.frame.relayout()
+                desk.redraw()
+        let flags = ipc.shm_get(va, 24)
+        if flags & 2 != 0 and self.alive:
+            self.alive = false
+            self.capture(false)
+            if self.frame != nil:
+                desk.close_frame(self.frame)
+            return nil
+        self.capture(flags & 1 != 0)
+        let n = ipc.shm_get(va, 32)
+        let res = ipc.shm_get(va, 56) if gpu != nil else 0       # the program draws into a buffer object of the GPU (a virtio-gpu resource): no copy at all
+        if res != self.res:
+            self.res = res
+            self.dirty()
+            desk.redraw()
+        if res != 0:
+            if n != self.seen:
+                self.seen = n
+                lay_force = true
+                self.place_surface(true)
+                if settings.debug and n % 30 == 0:
+                    log("game window: frame " .. to_string(n) .. ", drawn by the GPU from resource " .. to_string(res) .. ", " .. ("mouse captured" if self.captured else "mouse free"))
+                if settings.debug and n % 60 == 0 and gpu != nil:       # (a test aid: gpud reads the scanout surface back at the top and the bottom of the picture and logs the pixels)
+                    let cx = (self.abs_x() + self.sw // 2) * S
+                    ipc.send(gpu, "probe\t" .. to_string(cx) .. "\t" .. to_string((self.abs_y() + 10) * S) .. "\t" .. to_string(cx) .. "\t" .. to_string((self.abs_y() + self.sh - 12) * S))
+            else:
+                self.place_surface(false)
+        elif n != self.seen:
+            self.seen = n
+            ipc.shm_to_canvas(va, self.canvas, GLW_PIX)
+            self.dirty()
+            if settings.debug and n % 30 == 0 and self.res == 0:
+                let seen = {}
+                for k in range(0, 4096, 7):
+                    seen[ipc.shm_get(va, GLW_PIX + (k * 331 % (w * h)) * 4) & 0xFFFFFF] = true
+                log("game window: frame " .. to_string(n) .. ", " .. to_string(len(seen)) .. " colours in the samples, " .. ("mouse captured" if self.captured else "mouse free"))
+        if not self.captured and self.app != nil:
+            let x = self.app.mx - self.abs_x()
+            let y = self.app.my - self.abs_y()
+            if x != self.px or y != self.py:
+                self.px = x
+                self.py = y
+                self.put(6, x, y)
+    override func on_mouse_down(self, x, y, button):
+        self.pressed = true
+        self.put(3, 0 if button == 1 else (1 if button == 3 else 2), 1)
+    override func on_mouse_up(self, x, y, button, inside):
+        if self.pressed:
+            self.pressed = false
+            self.put(3, 0 if button == 1 else (1 if button == 3 else 2), 0)
+    override func on_wheel(self, dy):
+        self.put(4, -dy if dy != 0 else 0, 0)
+        return true
+    override func on_text(self, s):
+        for cp in s.codepoints():
+            self.put(5, cp, 0)
+    override func on_key(self, k):
+        return true
+    func scan(self, code, ext, down):
+        self.put(1, code | (256 if ext else 0), 1 if down else 0)
+    func rel(self, dx, dy):
+        if self.captured:
+            self.put(2, dx, dy)
+
+func glwin_message(q):
+    # "glwin <segment> <bytes> <path>": a program made a game window
+    let seg = ipc.shm_open(to_int(q[1]))
+    let view = GLView(seg)
+    let p = place()
+    view.frame = desk.open_window("Game", p[0], p[1], 652, 394, view)
+    let fr = view.frame
+    func closing(f):
+        view.capture(false)
+        if view.res != 0 and gpu != nil:
+            ipc.send(gpu, "nosurface")
+        if view.alive:
+            ipc.shm_set(seg[0], 24, ipc.shm_get(seg[0], 24) | 4)
+        view.alive = false
+        glwins = glwins.filter(x => x != view)
+        ipc.shm_close(seg[0])
+        return true
+    fr.on_close = closing
+    glwins.append(view)
+    log("game window " .. q[3])
+
+# raw keyboard and mouse movement go to the focused game window
+func glwin_input(e):
+    for v in glwins:
+        if v.frame != nil and v.app != nil and v.app.focus == v:
+            if e.type == "scan":
+                v.scan(e.code, e.ext, e.down)
+            else:
+                v.rel(e.dx, e.dy)
+
+# a test aid ("debug": true in /etc/sprintos.json): the screen of each terminal window, written to the log when it changes
+func debug_screens(a):
+    if settings.animtest and lay_on and lay_was:
+        lay_tick += 1
+        if lay_tick % 3 != 0 or lay_busy:
+            return nil                             # (a step every three seconds, and only when the animation before it is over: the host's renderer may be slow)
+        lay_cycle += 1
+        let step = lay_cycle % 8
+        let tw = desk.top()
+        if step == 1 and tw != nil:
+            lay_testwin = tw
+            desk.minimize(tw)
+        elif step == 2 and lay_testwin != nil:
+            desk.activate(lay_testwin)
+        elif tw != nil and (step == 3 or step == 4):
+            desk.toggle_max(tw)
+        elif step == 5 and tw != nil:
+            desk.close_frame(tw)
+        elif step == 6:
+            programs["Terminal"](nil)
+        log("animation test step " .. to_string(lay_cycle))
+        return nil                                 # (the check below would draw the desktop without effects right now and the animation would never start)
+    if settings.dragtest and lay_on and lay_was:
+        let tf = desk.top()
+        if tf != nil and tf.state == "normal":
+            tf.mode = "move"
+            tf.grab = [10, 5]
+            tf.on_drag(tf.x + 10 + (24 if tf.x < 300 else -270), tf.y + 5)
+            tf.mode = ""
+            log("window moved to " .. to_string(tf.x) .. "," .. to_string(tf.y))
+    if gpu != nil and psys.ms() % 5000 < 1100:
+        if lay_on and lay_was:
+            # the desktop drawn the old way (all in one picture) into the screen memory, without showing it: the GPU's layered picture (without the shadows, which the old way does not know) must equal it
+            lay_shadow = false
+            lay_force = true
+            lay_frame()
+            desk.redraw()
+            desk.draw()
+            gdev.present_scaled(desk.canvas, 0, 0, W // S, H // S, S)
+            ipc.send(gpu, "verify3d")
+            lay_shadow = true
+            lay_force = true
+            lay_stale = true
+        else:
+            ipc.send(gpu, "verify3d")                    # (a test aid: gpud compares the GPU's picture with the desktop's and logs it)
+    let nums = []
+    for n in ptys:
+        nums.append(n)
+    for n in nums:
+        let s = ptys[n]
+        if "sink" in s:
+            continue
+        let d = vt.dump(s.term.id)
+        if d != s.last:
+            s.last = d
+            log("terminal " .. to_string(n) .. " " .. to_string(s.term.cols) .. "x" .. to_string(s.term.rows) .. ": " .. d.replace("\n", "|"))
+
+# Every program the menus and the icons start goes through launch(), which keeps the "Recent" list.
+let recent = []
+func launch(label):
+    let keep = [label]
+    for r in recent:
+        if r != label and len(keep) < 5:
+            keep.append(r)
+    recent = keep
+    programs[label](nil)
+
+# registers a program and gives back what an icon calls
+func program(label, opener):
+    programs[label] = opener
+    return ic => launch(label)
+
+func entry(label):
+    return [label, a => launch(label)]
+
+func recent_entry(label):
+    return [label, a => launch(label)]
+
+# the Search window: type to filter the programs, Enter (or a click) starts the first (or the clicked) one
+func open_search(ic = nil):
+    let p = place()
+    let names = []
+    for k in programs:
+        names.append(k)
+    names.sort()
+    let q = gui.input("", "Search programs")
+    let list = gui.listbox(names.copy(), nil, 8)
+    list.set_flex(1)
+    let frame = nil
+    func refresh(w):
+        let t = q.text.lower()
+        let items = []
+        for n in names:
+            if t == "" or n.lower().contains(t):
+                items.append(n)
+        list.items = items
+        list.selected = -1
+        list.dirty()
+    func start(label):
+        desk.close_frame(frame)
+        launch(label)
+    func picked(l):
+        if l.selected >= 0 and l.selected < len(l.items):
+            start(l.items[l.selected])
+    func submit(w):
+        if len(list.items) > 0:
+            start(list.items[0])
+    q.on_change = refresh
+    q.on_submit = submit
+    list.on_select = picked
+    frame = desk.open_window("Search", p[0], p[1], 260, 220, gui.column([q, list], 4, 6))
+    desk.set_focus(q)
+    log("open Search")
+
+# the Start menu is built each time it opens (the Recent list changes)
+func make_start(d):
+    let rec = []
+    for r in recent:
+        rec.append(recent_entry(r))
+    if len(rec) == 0:
+        rec = [["(none yet)", nil]]
+    return [["Accessories", [entry("Terminal"), entry("Files"), entry("Notes"), entry("Paint"), entry("Calendar"), entry("Calculator"), entry("Explorer"), entry("Demo"), entry("Shell")]],
+            ["System", [entry("System"), entry("Settings"), entry("About")]],
+            ["Recent", rec],
+            "-",
+            ["Search...", a => open_search()],
+            "-",
+            ["Restart", restart], ["Power off", power_off]]
+
+if settings.debug:
+    desk.every(1000, debug_screens)
+desk.set_start_menu(make_start)
+desk.set_desktop_menu([entry("Terminal"), entry("Files"), entry("Notes"), "-", entry("Settings"), entry("About")])
+const TITLES = {"Minecraft": ["Game"], "Images": ["Image viewer"], "Audio": ["Audio player"], "Video": ["Video player"], "System": ["System"], "Paint": ["Paint"]}
+for item in [["Terminal", open_terminal], ["Notes", open_notes], ["Files", open_files], ["System", open_monitor], ["Paint", open_paint], ["Calendar", open_calendar], ["Calculator", open_calculator], ["Images", w => media_ui.open_image(w)], ["Audio", w => media_ui.open_audio(w)], ["Video", w => media_ui.open_video(w)],
+             ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings]]:
+    desk.add_app(item[0], program(item[0], item[1]), TITLES[item[0]] if item[0] in TITLES else nil)
+apply_settings()
+
+ipc.register("gui")
+show_clock()
+log("clock face: " .. clockfmt.clock(rtc.now(), settings.tz, settings.h24) .. " (UTC" .. ("+" if settings.tz >= 0 else "") .. to_string(settings.tz) .. (", 24-hour" if settings.h24 else ", 12-hour") .. ")")
+func update_clock(a):
+    show_clock()
+desk.every(5000, update_clock)
+
+# ---- the pointer ---------------------------------------------------------------------------------
+let cursor_cache = {}
+let cursor_now = ""
+let cursor_seg = nil
+func set_pointer(name):
+    if name == cursor_now:
+        return nil
+    cursor_now = name
+    if not (name in cursor_cache):
+        let c = gfx.canvas(24, 24, 0xFF00FF)
+        gui.draw_cursor(c, name, 8, 8)
+        cursor_cache[name] = c
+    if gpu != nil:
+        if cursor_seg == nil:
+            cursor_seg = ipc.shm_create(24 * 24 * 4)
+        ipc.canvas_to_shm(cursor_cache[name], cursor_seg[1])
+        ipc.send(gpu, "cursor_image\t" .. to_string(cursor_seg[0]) .. "\t8\t8")
+    else:
+        gdev.cursor_image(cursor_cache[name], 8, 8)
+
+func cursor_to(x, y):
+    if gpu != nil:
+        ipc.send(gpu, "cursor_move\t" .. to_string(x) .. "\t" .. to_string(y))
+    else:
+        gdev.cursor_move(x, y)
+
+# a rectangle of the logical desktop: its pixels are repeated S times each way on the screen
+func show(rx, ry, rw, rh):
+    gdev.present_scaled(desk.canvas, rx, ry, rw, rh, S)
+    if gpu != nil:
+        ipc.send(gpu, "flush\t" .. to_string(rx * S) .. "\t" .. to_string(ry * S) .. "\t" .. to_string(rw * S) .. "\t" .. to_string(rh * S))
+
+# ---- the layered desktop: with VirGL the GPU composes the screen from layers: the wallpaper and icons, one picture per window, the menu bar, dock and menus on top ----
+# A layer is a texture of gpud (B8G8R8A8) that guid fills through shared memory; the colour key (magenta) is transparent. Moving or raising a window only changes the stack gpud is told about.
+const LK = 0xFF00FF
+
+func gpu_layer(id, w, h):
+    let L = lay[id]
+    if L != nil and L.w == w and L.h == h:
+        return L
+    if L != nil:
+        ipc.shm_close(L.va)                      # (the old picture's memory: gpud frees the texture when the new layer takes the id)
+    ipc.send(gpu_pid, "layer_new\t" .. to_string(id) .. "\t" .. to_string(w) .. "\t" .. to_string(h))
+    while true:
+        let m = ipc.recv_from()
+        if m[0] == gpu_pid and m[1].starts_with("layer\t"):
+            let r = m[1].split("\t")
+            if r[1] == "0":
+                return nil
+            let seg = ipc.shm_open(to_int(r[1]))
+            let c = gfx.canvas(w, h, 0x000000)
+            L = {canvas: c, va: seg[0], w: w, h: h, fresh: true}
+            lay[id] = L
+            return L
+        held.append(m)
+
+func lay_upload(id, L, x, y, w, h, key):
+    ipc.canvas_to_shm_rect(L.canvas, L.va, x, y, w, h, key)
+    ipc.send(gpu_pid, "layer_up\t" .. to_string(id) .. "\t" .. to_string(x) .. "\t" .. to_string(y) .. "\t" .. to_string(w) .. "\t" .. to_string(h))
+
+func rects_meet(d, x0, y0, x1, y1):
+    return d[0] < x1 and d[2] > x0 and d[1] < y1 and d[3] > y0
+
+# draws what changed into the layers and tells the GPU the stack; false: the desktop has to be drawn the old way (a modal dialog dims everything, the second pointer is drawn into the picture)
+const INACTIVE_ALPHA = 226
+const ANIM_STEPS = 8              # an animation is this many pictures, however fast they come (the host's renderer may be slow)
+
+func lay_ease(t):
+    let u = 1.0 - t
+    return 1.0 - u * u * u
+
+func lay_start(id, kind, r0, r1, a0, a1):
+    lay_anim[id] = {i: 0, r0: r0, r1: r1, a0: a0, a1: a1, kind: kind}
+
+# where a window shrinks to when it is minimised (the middle of the dock)
+func lay_dock_rect():
+    return [desk.width // 2 - 20, desk.height - 14, 40, 10]
+
+# the state of an animation now: [x, y, w, h, alpha 0..255] or nil when it is over
+func lay_at(a):
+    a.i += 1
+    if a.i > ANIM_STEPS:
+        return nil
+    let e = lay_ease(a.i / ANIM_STEPS)
+    let r = []
+    for i in range(4):
+        r.append(to_int(a.r0[i] + (a.r1[i] - a.r0[i]) * e))
+    r.append(to_int(a.a0 + (a.a1 - a.a0) * e))
+    return r
+
+# the Frame a layer belongs to, nil when it is gone
+
+func lay_frame():
+    if desk.modal != nil or settings.mc:
+        lay_stale = true
+        return false
+    if desk.needs_layout:
+        desk.relayout()
+    let full = desk.full or lay_stale or (desk.needs_draw and desk.damage == nil)
+    let d = desk.damage
+    let ov = desk.overlay_on() or desk.ov_prev
+    let touched = false
+    let n_base = 0
+    let n_win = 0
+    let n_top = 0
+    let moved = desk.stack_changed
+    let w0 = desk.width
+    let h0 = desk.height
+    # a window that is gone gives its layer back
+    let now = psys.ms()
+    lay_t0 = now
+    for id in lay_ids.filter(i => true):
+        if not desk.wins.contains(lay_frames[id]):
+            let lst = lay_last[id]
+            if lay_shadow and lst != nil and lst[0]:
+                lay_ghosts.append({id: id, rect: [lst[2], lst[3], lst[4], lst[5]], i: 0})       # (the closed window fades out)
+            else:
+                ipc.send(gpu_pid, "layer_free\t" .. to_string(id))
+                lay[id] = nil
+            lay_frames[id] = nil
+            lay_last[id] = nil
+            lay_anim[id] = nil
+            lay_ids = lay_ids.filter(i => i != id)
+    # the base: wallpaper and icons
+    let base_dirty = full
+    if not full and d != nil:
+        for ch in desk.root.children:
+            if ch != desk.bar and ch != desk.dock and ch != desk.wall and not desk.wins.contains(ch) and rects_meet(d, ch.x - 2, ch.y - 2, ch.x + ch.w + 2, ch.y + ch.h + 2):
+                base_dirty = true
+    let B = gpu_layer(1, w0, h0)
+    if B == nil:
+        return false
+    if base_dirty or B.fresh:
+        let was = []
+        for ch in desk.root.children:
+            was.append(ch.visible)
+            if desk.wins.contains(ch) or ch == desk.bar or ch == desk.dock:
+                ch.visible = false
+        B.canvas.clear(0x000000)
+        desk.draw_root(B.canvas)
+        let i = 0
+        for ch in desk.root.children:
+            ch.visible = was[i]
+            i += 1
+        lay_upload(1, B, 0, 0, w0, h0, -1)
+        B.fresh = false
+        touched = true
+        n_base = 1
+    # the windows
+    let wm_on = true
+    for f in desk.wins:
+        if lay_shadow and f.lid != 0 and lay_last[f.lid] != nil:
+            # what changed since the last stack: minimised, restored, maximised
+            let lst = lay_last[f.lid]
+            let cur = [f.x, f.y, f.w, f.h]
+            if lst[0] and not f.visible:
+                lay_start(f.lid, "minimise", [lst[2], lst[3], lst[4], lst[5]], lay_dock_rect(), 255, 0)
+            elif not lst[0] and f.visible:
+                lay_start(f.lid, "restore", lay_dock_rect(), cur, 0, 255)
+            elif f.visible and lst[1] != f.state:
+                lay_start(f.lid, "resize", [lst[2], lst[3], lst[4], lst[5]], cur, 255, 255)
+        if not f.visible:
+            if f.lid != 0:
+                let lst2 = lay_last[f.lid]
+                lay_last[f.lid] = [false, f.state, lst2[2] if lst2 != nil else f.x, lst2[3] if lst2 != nil else f.y, lst2[4] if lst2 != nil else f.w, lst2[5] if lst2 != nil else f.h]
+            continue
+        let opening = f.lid == 0
+        if f.lid == 0:
+            f.lid = lay_next
+            lay_next += 1
+        let F = gpu_layer(f.lid, f.w, f.h)
+        if F == nil:
+            return false
+        if lay_frames[f.lid] == nil:
+            lay_ids.append(f.lid)
+        lay_frames[f.lid] = f
+        if opening and lay_shadow:
+            lay_start(f.lid, "open", [f.x + f.w // 20, f.y + f.h // 20, f.w - f.w // 10, f.h - f.h // 10], [f.x, f.y, f.w, f.h], 0, 255)
+        lay_last[f.lid] = [true, f.state, f.x, f.y, f.w, f.h]
+        let dirty = full or F.fresh or f.ldirty
+        if not dirty and d != nil:
+            dirty = rects_meet(d, f.x - 2, f.y - 2, f.x + f.w + 2, f.y + f.h + 6)
+        if dirty:
+            F.canvas.clear(LK)
+            desk.draw_widget_at(f, F.canvas, 0, 0)
+            lay_upload(f.lid, F, 0, 0, f.w, f.h, LK)
+            F.fresh = false
+            f.ldirty = false
+            touched = true
+            n_win += 1
+    # the top: menu bar, dock, menus
+    let T = gpu_layer(2, w0, h0)
+    if T == nil:
+        return false
+    let top_dirty = full or T.fresh or ov
+    if not top_dirty and d != nil:
+        top_dirty = rects_meet(d, 0, 0, w0, desk.bar.h) or rects_meet(d, desk.dock.x, desk.dock.y, desk.dock.x + desk.dock.w, desk.dock.y + desk.dock.h)
+    if top_dirty:
+        T.canvas.clear(LK)
+        desk.draw_widget_at(desk.bar, T.canvas, desk.bar.x, desk.bar.y)
+        desk.draw_widget_at(desk.dock, T.canvas, desk.dock.x, desk.dock.y)
+        desk.draw_overlays(T.canvas)
+        lay_upload(2, T, 0, 0, w0, h0, LK)
+        T.fresh = false
+        touched = true
+        n_top = 1
+    desk.mark_drawn()
+    desk.stack_changed = false
+    lay_stale = false
+    if lay_shadow:
+        let K = gpu_layer(3, 4, 4)
+        if K != nil and K.fresh:
+            K.canvas.clear(0x000000)
+            lay_upload(3, K, 0, 0, 4, 4, -1)
+            K.fresh = false
+    # the stack, bottom first
+    let es = ["L,1,0,0," .. to_string(w0 * S) .. "," .. to_string(h0 * S) .. ",255,1"]
+    let busy = false
+    for f in desk.wins:
+        if f.lid == 0:
+            continue
+        let rect = [f.x, f.y, f.w, f.h]
+        let alpha = 255 if (f.active or not lay_shadow) else INACTIVE_ALPHA
+        let anim = false
+        let an = lay_anim[f.lid] if lay_shadow else nil
+        if an != nil:
+            let st = lay_at(an)
+            if st == nil:
+                lay_anim[f.lid] = nil
+            else:
+                anim = true
+                busy = true
+                rect = [st[0], st[1], st[2], st[3]]
+                alpha = st[4] * alpha // 255
+                if settings.debug:
+                    log("animation " .. an.kind .. " (" .. to_string(now - lay_prev) .. " ms after the last picture, drawing took " .. to_string(psys.ms() - now) .. " ms): " .. to_string(rect[0]) .. "," .. to_string(rect[1]) .. " " .. to_string(rect[2]) .. "x" .. to_string(rect[3]) .. " alpha " .. to_string(alpha))
+        if not f.visible and not anim:
+            continue
+        if lay_shadow and f.state != "max" and not anim:
+            # a soft shadow: twelve translucent black rectangles, each a pixel bigger than the one before (the sum fades smoothly towards the outside)
+            for i in range(1, 13):
+                es.append("L,3," .. to_string((f.x - i + 1) * S) .. "," .. to_string((f.y - i + 4) * S) .. "," .. to_string((f.w + 2 * i) * S) .. "," .. to_string((f.h + 2 * i) * S) .. "," .. ("6" if f.active else "4") .. ",0")
+        if not anim:
+            for v in glwins:
+                if v.frame == f and v.res != 0 and v.sw > 0:
+                    es.append("R," .. to_string(v.res) .. "," .. to_string(v.abs_x() * S) .. "," .. to_string(v.abs_y() * S) .. "," .. to_string(v.sw * S) .. "," .. to_string(v.sh * S) .. ",255,0")
+            for vv in vid_views:
+                if vv.ow > 0 and desk.frame_of(vv) == f:
+                    es.append("L," .. to_string(vv.lid) .. "," .. to_string((vv.abs_x() + (vv.w - vv.ow) // 2) * S) .. "," .. to_string((vv.abs_y() + (vv.h - vv.oh) // 2) * S) .. "," .. to_string(vv.ow * S) .. "," .. to_string(vv.oh * S) .. ",255,1")
+        es.append("L," .. to_string(f.lid) .. "," .. to_string(rect[0] * S) .. "," .. to_string(rect[1] * S) .. "," .. to_string(rect[2] * S) .. "," .. to_string(rect[3] * S) .. "," .. to_string(alpha) .. ",1")
+    # windows that were closed fade out
+    let keep = []
+    for g in lay_ghosts:
+        g.i += 1
+        let t = g.i / ANIM_STEPS
+        if g.i > ANIM_STEPS:
+            ipc.send(gpu_pid, "layer_free\t" .. to_string(g.id))
+            lay[g.id] = nil
+        else:
+            let e = lay_ease(t)
+            let r = g.rect
+            let dx = to_int(r[2] * 0.05 * e)
+            let dy = to_int(r[3] * 0.05 * e)
+            es.append("L," .. to_string(g.id) .. "," .. to_string((r[0] + dx) * S) .. "," .. to_string((r[1] + dy) * S) .. "," .. to_string((r[2] - 2 * dx) * S) .. "," .. to_string((r[3] - 2 * dy) * S) .. "," .. to_string(to_int(255 * (1.0 - e))) .. ",1")
+            keep.append(g)
+            busy = true
+            if settings.debug:
+                log("animation close: " .. to_string(r[0] + dx) .. "," .. to_string(r[1] + dy) .. " " .. to_string(r[2] - 2 * dx) .. "x" .. to_string(r[3] - 2 * dy) .. " alpha " .. to_string(to_int(255 * (1.0 - e))))
+    lay_ghosts = keep
+    lay_busy = busy
+    lay_prev = now
+    es.append("L,2,0,0," .. to_string(w0 * S) .. "," .. to_string(h0 * S) .. ",255,1")
+    let sig = es.join(" ")
+    if settings.debug and (touched or moved):
+        log("layers drawn: " .. to_string(n_base) .. " base, " .. to_string(n_win) .. " windows, " .. to_string(n_top) .. " top" .. (" (a window moved)" if moved else ""))
+    if touched or sig != lay_sig or lay_force:
+        lay_sig = sig
+        lay_force = false
+        ipc.send(gpu_pid, "compose\t" .. es.join("\t"))
+    if busy:
+        lay_force = true                               # (the next picture of the animation)
+    return true
+
+# ---- a video player's picture as a layer of its own: mediad decodes into shared memory, gpud copies the frame straight into the texture, guid only tells the GPU where it goes ----
+let vid_next = 5000
+
+class VideoLayerView extends gui.Widget:
+    let lid = 0
+    let ow = 0
+    let oh = 0
+    let n = 0
+    override func init(self, w, h):
+        super(0, 0, w, h)
+        vid_next += 1
+        self.lid = vid_next
+    override func draw_self(self, c, ax, ay):
+        c.fill_rect(ax, ay, self.w, self.h, 0x000000)
+        if self.ow > 0:
+            c.fill_rect(ax + (self.w - self.ow) // 2, ay + (self.h - self.oh) // 2, self.ow, self.oh, 0xFF00FF)      # the colour key: the video layer shows here
+
+func make_video_view(w, h):
+    if not lay_on:
+        return nil
+    let v = VideoLayerView(w, h)
+    vid_views.append(v)
+    return v
+
+func video_size(v, w, h):
+    v.ow = w
+    v.oh = h
+    ipc.send(gpu_pid, "layer_new\t" .. to_string(v.lid) .. "\t" .. to_string(w) .. "\t" .. to_string(h) .. "\tx")
+    v.dirty()
+    desk.redraw()
+
+func video_frame(v, seg, offset):
+    ipc.send(gpu_pid, "layer_blit\t" .. to_string(v.lid) .. "\t" .. to_string(seg) .. "\t" .. to_string(offset))
+    lay_force = true
+    v.n += 1
+    if settings.debug and (v.n % 20 == 0 or v.n < 4):     # (a test aid: gpud reads three pixels of the video back and logs them)
+        let cx = (v.abs_x() + v.w // 2) * S
+        let cy = (v.abs_y() + v.h // 2) * S
+        ipc.send(gpu_pid, "probe\t" .. to_string(cx - 60 * S) .. "\t" .. to_string(cy) .. "\t" .. to_string(cx) .. "\t" .. to_string(cy) .. "\t" .. to_string(cx + 60 * S) .. "\t" .. to_string(cy))
+        log("video frame " .. to_string(v.n) .. " drawn by the GPU from layer " .. to_string(v.lid))
+
+# ---- the input driver: events arrive as messages (inputd is interrupt driven), the pointer position is kept here ----
+let input = uinput.Input(W, H)
+for i in range(100):
+    input_pid = ipc.lookup("input")
+    if input_pid != nil:
+        break
+    psys.sleep_ms(20)
+if input_pid == nil:
+    log("no input driver")
+else:
+    io.flush()
+    ipc.send(input_pid, "sub\t" .. to_string(W) .. "\t" .. to_string(H))
+    while true:
+        let m = ipc.recv_from()
+        if m[0] == input_pid:
+            let f = m[1].split("\t")
+            input.mx = to_int(f[1])
+            input.my = to_int(f[2])
+            break
+
+# ---- main loop ----------------------------------------------------------------------------------
+# The process sleeps in ipc.recv_from() until something happens: an input event from inputd, a request from a client, or the 20 ms frame tick (a timer
+# interrupt of the kernel). No device is polled.
+apply_input()
+apply_sound()
+mc_reset()
+if settings.autostart != "" and settings.autostart in programs:
+    programs[settings.autostart](nil)
+if lay_on:
+    wm.set_layered(true)
+    lay_was = lay_frame()
+if not lay_was:
+    desk.draw()
+    show(0, 0, W // S, H // S)
+set_pointer("arrow")
+cursor_to(input.mx, input.my)
+log("ready after " .. to_string(psys.ms()) .. " ms")
+
+let last = psys.ms()
+let frames = 0
+let evs = []
+let active_until = 0
+let wakeups = 0
+let wake_t0 = psys.ms()
+# how long the loop may sleep between two ticks: 20 ms (50 pictures a second) while anything moves or the user is at work, a quarter of a second on a quiet desktop
+# (timers and cursor blinking still see the time pass: the tick carries the milliseconds that went by)
+func tick_period(now):
+    if xdisp != nil or lay_busy or len(glwins) > 0 or now < active_until or len(desk.tweens) > 0 or len(desk.toasts) > 0 or settings.mc:
+        return 20
+    let p = 250
+    for tm in desk.timers:
+        if tm.every > 0 and tm.every < p:
+            p = tm.every if tm.every >= 20 else 20
+    return p
+while desk.running:
+    let wait = tick_period(psys.ms()) - (psys.ms() - last)
+    if wait < 1:
+        wait = 1
+    io.flush()
+    let m = nil
+    if len(held) > 0:
+        m = held[0]
+        held = held.slice(1, len(held))
+    else:
+        m = ipc.recv_from(true, wait)
+    wakeups += 1
+    if settings.debug and psys.ms() - wake_t0 >= 5000:
+        log("loop: " .. to_string(wakeups * 1000 // (psys.ms() - wake_t0)) .. " wakeups a second, " .. to_string(frames) .. " pictures so far")
+        wakeups = 0
+        wake_t0 = psys.ms()
+    if m != nil:
+        active_until = psys.ms() + 1500
+    while m != nil:
+        if m[0] == input_pid and m[1].starts_with("in\t"):
+            for e in input.feed(m[1].slice(3, len(m[1]))):
+                if S > 1 and "x" in e:
+                    e.x = e.x // S                  # the pointer is kept in screen pixels, the desktop works in logical ones
+                    e.y = e.y // S
+                if e.type == "scan" or e.type == "rel":
+                    glwin_input(e)
+                elif not mc_filter(e, evs):
+                    evs.append(e)
+        elif m[0] == input_pid:
+            pass                                   # an answer to a setting (speed, double click time)
+        elif m[1].starts_with("glwin\t"):
+            linux_pid = m[0] if linux_pid == nil else linux_pid
+            glwin_message(m[1].split("\t"))
+        elif linux_pid != nil and m[0] == linux_pid:
+            linux_message(m[1])
+        elif m[0] == media_ui.media_server():
+            media_ui.mediad_message(m[1])
+        elif m[0] == audio_pid():
+            pass                                   # answers of the sound server (volume)
+        elif gpu != nil and m[0] == gpu_pid:
+            pass                                   # an answer of the GPU server
+        else:
+            serve(m[0], m[1])
+        m = ipc.recv_from(false)
+    let moved = false
+    for ev in evs:
+        if ev.type == "mouse_move":
+            moved = true
+        desk.dispatch(ev)
+    evs = []
+    desk.pump()
+    let now = psys.ms()
+    if now - last >= tick_period(now):
+        xdisplay_tick(now)
+        desk.dispatch(gui.tick(now - last))
+        desk.pump()
+        last = now
+    if mc.dirty:                                        # the second pointer moved: what it covered is repainted, then it is drawn again
+        mc.dirty = false
+        if mc.shown != nil:
+            desk.add_damage(mc.shown[0], mc.shown[1], mc.shown[2], mc.shown[3])
+        desk.add_damage(mc.x - 2, mc.y - 2, mc.x + 22, mc.y + 26)
+    if lay_on and (desk.needs_draw or lay_force or desk.stack_changed):
+        if lay_frame():
+            lay_was = true
+            frames += 1
+        elif lay_was:
+            lay_was = false
+            desk.redraw()                          # (the old way needs the whole picture once)
+    if desk.needs_draw:
+        desk.draw()
+        let r = desk.last_rect
+        if settings.mc:
+            mc_draw()
+            let x0 = imin(r[0], mc.shown[0])
+            let y0 = imin(r[1], mc.shown[1])
+            let x1 = imax(r[0] + r[2], mc.shown[2])
+            let y1 = imax(r[1] + r[3], mc.shown[3])
+            x0 = imax(0, x0)
+            y0 = imax(0, y0)
+            r = [x0, y0, imin(desk.width, x1) - x0, imin(desk.height, y1) - y0]
+        show(r[0], r[1], r[2], r[3])
+        frames += 1
+    if moved:
+        cursor_to(input.mx, input.my)
+        set_pointer(desk.cursor_name())
+log("stopped after " .. to_string(frames) .. " frames")
