@@ -378,6 +378,21 @@ static SpStatus i_shm_blit8(SpVM *vm, int argc, const SpValue *argv, SpValue *re
     *ret = sp_nil();
     return SP_OK;
 }
+/* dup_cols(pix, w, rows): in each of the first rows rows of a w-wide typed.u8 picture, copy every even pixel to the pixel after it */
+static SpStatus i_dup_cols(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    unsigned char *d = typed_u8_data(argv[0]);
+    int64_t w, rows;
+    if (!d) return sp_throw(vm, "TypeError", "ipc.dup_cols: expected a typed.u8");
+    if (need_i(vm, argv[1], &w) != SP_OK || need_i(vm, argv[2], &rows) != SP_OK) return SP_E_RUNTIME;
+    if (w < 2 || rows < 0 || (int64_t)typed_len(argv[0]) < w * rows) return sp_throw(vm, "ValueError", "ipc.dup_cols: bad size");
+    for (int64_t y = 0; y < rows; y++) {
+        unsigned char *r = d + y * w;
+        for (int64_t x = 0; x + 1 < w; x += 2) r[x + 1] = r[x];
+    }
+    *ret = sp_nil();
+    return SP_OK;
+}
 static SpStatus i_shm_write(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
     if (argv[2].type != SP_T_STRING) return sp_throw(vm, "TypeError", "ipc.shm_write: expected a string");
@@ -553,7 +568,7 @@ static const SpNativeDesc ipc_fns[] = {
     {"recv_from", 0, 2, 0, SP_NATIVE_ALLOCATES, i_recv_from}, {"irq_register", 2, 2, 0, 0, i_irq_register}, {"irq_ack", 1, 1, 0, 0, i_irq_ack}, {"register", 1, 1, 0, 0, i_register}, {"lookup", 1, 1, 0, 0, i_lookup},
     {"shm_create", 1, 1, 0, SP_NATIVE_ALLOCATES, i_shm_create}, {"shm_open", 1, 1, 0, SP_NATIVE_ALLOCATES, i_shm_open},
     {"shm_close", 1, 1, 0, 0, i_shm_close}, {"shm_read", 3, 3, 0, SP_NATIVE_ALLOCATES, i_shm_read},
-    {"shm_write", 3, 3, 0, 0, i_shm_write}, {"shm_bytes", 3, 3, 0, SP_NATIVE_ALLOCATES, i_shm_bytes}, {"shm_put", 3, 3, 0, 0, i_shm_put}, {"shm_blit8", 7, 7, 0, 0, i_shm_blit8}, {"shm_get", 2, 2, 0, 0, i_shm_get}, {"shm_set", 3, 3, 0, 0, i_shm_set},
+    {"shm_write", 3, 3, 0, 0, i_shm_write}, {"shm_bytes", 3, 3, 0, SP_NATIVE_ALLOCATES, i_shm_bytes}, {"shm_put", 3, 3, 0, 0, i_shm_put}, {"shm_blit8", 7, 7, 0, 0, i_shm_blit8}, {"dup_cols", 3, 3, 0, 0, i_dup_cols}, {"shm_get", 2, 2, 0, 0, i_shm_get}, {"shm_set", 3, 3, 0, 0, i_shm_set},
     {"send", 2, 2, 0, 0, i_send}, {"recv", 0, 1, 0, SP_NATIVE_ALLOCATES, i_recv},
 };
 
