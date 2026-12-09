@@ -636,6 +636,7 @@ func remote_open(src, q):
         log("window " .. to_string(win.id) .. " closed")
         return true
     win.frame.on_close = closed
+    desk.set_focus(win.view)                   # the new window gets the keys at once
     remote[to_string(win.id)] = win
     log("window " .. to_string(win.id) .. " of pid " .. to_string(src) .. " opened (" .. to_string(w) .. "x" .. to_string(h) .. ")")
     return "ok\t" .. to_string(win.id)

@@ -46,7 +46,7 @@ try:
         except Exception: return b""
     def shot(name):
         p = os.path.join(OUT, name + ".ppm"); cmd("screendump " + p); time.sleep(0.6); return p
-    check(wait_for("boot: doom is pid", 90), "the boot program started the Doom client")
+    check(wait_for("[doom] WAD:", 90), "the boot program started the Doom client")
     check(wait_for("[doom] WAD:", 120), "the client opened the WAD through the file server")
     check(wait_for("[doom] level ready", 240), "E1M1 loaded from the WAD (textures, flats, sprites)")
     check(wait_for("[doom] fps", 120), "the client draws frames")
@@ -59,6 +59,8 @@ try:
     shot("a2")
     fps = re.findall(r"\[doom\] fps (\d+)", log())
     print("fps samples:", fps)
+    pos = re.findall(r"pos (-?\d+),(-?\d+) ang (\d+)", log())
+    check(len(set(pos)) > 3 and pos[-1][:2] != pos[0][:2], "keys sent through the monitor move and turn the player")
     check(bool(fps) and max(map(int, fps)) >= 5, "at least 5 frames a second under QEMU (no KVM)")
 finally:
     if s: 

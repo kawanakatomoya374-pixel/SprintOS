@@ -12,7 +12,9 @@ static SpStatus load_source(void *ud, const char *name, const char **src, size_t
     (void)ud;
     const BundledMod *b = bundled_find(name, strlen(name));
     if (!b) return SP_E_IMPORT;
-    *src = (const char *)b->src;
+    char *u = bundled_unpack(b);   /* the table holds LZ4 blocks; the loader copies what it is given, and the few hundred KiB stay for the VM's life */
+    if (!u) return SP_E_IMPORT;
+    *src = u;
     *len = b->len;
     *path = b->name;
     return SP_OK;
