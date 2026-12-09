@@ -182,6 +182,11 @@ export func dispatch(p):
         for i in range(6):
             p.space.write64(arg(p, 0) + i * 8, t[i])
         return 0
+    if nr == 1070:   # entropy(out): 32 bytes of the kernel's jitter pool at out; the result is the number of bits credited to the pool so far
+        let e = hw.entropy_read()
+        for i in range(4):
+            p.space.write64(arg(p, 0) + i * 8, e[1 + i])
+        return e[0]
     if nr == 1009:   # reboot (gui process only)
         if not p.gui:
             return EPERM

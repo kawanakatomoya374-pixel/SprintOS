@@ -242,6 +242,18 @@ static SpStatus d_rtc(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     for (int i = 0; i < 6; i++) (void)sp_array_push(vm, *ret, sp_int((int64_t)t[i]));
     return SP_OK;
 }
+/* entropy() -> [bits, 32 bytes as a typed.u8]: the kernel's pool of interrupt timing jitter (a rough count of bits) */
+static SpStatus d_entropy(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    (void)argv;
+    uint64_t w[4] = {0};
+    long bits = sc3(1070, (long)(uintptr_t)w, 0, 0);
+    SpStatus s = sp_new_array(vm, 2, ret);
+    if (s != SP_OK) return s;
+    (void)sp_array_push(vm, *ret, sp_int((int64_t)bits));
+    (void)sp_array_push(vm, *ret, typed_u8_from(vm, (const unsigned char *)w, sizeof w));
+    return SP_OK;
+}
 static SpStatus d_poweroff(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)vm;
     (void)argc;
@@ -263,7 +275,7 @@ static const SpNativeDesc gdev_fns[] = {
     {"fb_map", 0, 0, 0, SP_NATIVE_ALLOCATES, d_fb_map}, {"fb_use", 4, 4, 0, 0, d_fb_use}, {"present", 1, 7, 0, 0, d_present}, {"present_scaled", 6, 6, 0, 0, d_present_scaled},
     {"cursor_image", 3, 3, 0, 0, d_cursor_image}, {"cursor_move", 2, 2, 0, 0, d_cursor_move},
     {"input", 0, 0, 0, SP_NATIVE_ALLOCATES, d_input}, {"mem_info", 0, 0, 0, SP_NATIVE_ALLOCATES, d_mem_info},
-    {"rtc", 0, 0, 0, SP_NATIVE_ALLOCATES, d_rtc}, {"poweroff", 0, 0, 0, 0, d_poweroff}, {"reboot", 0, 0, 0, 0, d_reboot},
+    {"rtc", 0, 0, 0, SP_NATIVE_ALLOCATES, d_rtc}, {"entropy", 0, 0, 0, SP_NATIVE_ALLOCATES, d_entropy}, {"poweroff", 0, 0, 0, 0, d_poweroff}, {"reboot", 0, 0, 0, 0, d_reboot},
 };
 
 /* ---- module `ipc`: shared memory segments (1010..1012) and messages between processes (1013, 1014) ---- */

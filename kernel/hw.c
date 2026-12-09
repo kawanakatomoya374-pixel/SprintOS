@@ -561,6 +561,61 @@ static SpStatus h_count_user(SpVM *vm, int argc, const SpValue *argv, SpValue *r
     (void)sp_array_push(vm, *ret, sp_int((int64_t)tb));
     return SP_OK;
 }
+/* ---- entropy: the timing jitter of interrupts and system calls. Every event mixes the time stamp counter into a pool; an event counts as one bit only when the low byte
+   of the gap since the last event is not the same as last time (a very rough, deliberately low estimate). entropy_read() hashes the pool into 32 bytes. ---- */
+#include "../../sprintssl/c/sslcore.h"
+static uint8_t ent_pool[64];
+static uint64_t ent_last, ent_events, ent_bits;
+static uint8_t ent_last_gap;
+static volatile int ent_lock;
+static void ent_add(uint64_t v) {
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    uint64_t t = ((uint64_t)hi << 32) | lo;
+    while (__atomic_exchange_n(&ent_lock, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    uint8_t gap = (uint8_t)(t - ent_last);
+    if (ent_events > 0 && gap != ent_last_gap && ent_bits < 4096) ent_bits++;
+    ent_last_gap = gap;
+    ent_last = t;
+    uint64_t x = t ^ (v * 0x9E3779B97F4A7C15ull);
+    unsigned at = (unsigned)(ent_events * 5) & 63u;
+    for (int i = 0; i < 8; i++) ent_pool[(at + (unsigned)i) & 63u] ^= (uint8_t)(x >> (8 * i)) + (uint8_t)ent_events;
+    ent_events++;
+    __atomic_store_n(&ent_lock, 0, __ATOMIC_RELEASE);
+}
+static SpStatus h_entropy_add(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    ARG_INT(0, v);
+    (void)vm;
+    ent_add((uint64_t)v);
+    *ret = sp_nil();
+    return SP_OK;
+}
+/* entropy_read() -> [bits credited so far, w0, w1, w2, w3]: 32 bytes of hash of the pool (the pool keeps its state) */
+static SpStatus h_entropy_read(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    (void)argv;
+    ent_add(0x5EED);
+    uint8_t out[32];
+    while (__atomic_exchange_n(&ent_lock, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    ssl_sha256_ctx c;
+    ssl_sha256_init(&c);
+    ssl_sha256_update(&c, ent_pool, sizeof ent_pool);
+    ssl_sha256_update(&c, (const uint8_t *)&ent_events, sizeof ent_events);
+    ssl_sha256_final(&c, out);
+    uint64_t bits = ent_bits;
+    ent_pool[(unsigned)ent_events & 63u] ^= out[0];               /* what was handed out is not left in the pool as it was */
+    __atomic_store_n(&ent_lock, 0, __ATOMIC_RELEASE);
+    SpStatus st = sp_new_array(vm, 5, ret);
+    if (st != SP_OK) return st;
+    (void)sp_array_push(vm, *ret, sp_int((int64_t)bits));
+    for (int i = 0; i < 4; i++) {
+        uint64_t w;
+        memcpy(&w, out + 8 * i, 8);
+        (void)sp_array_push(vm, *ret, sp_int((int64_t)w));
+    }
+    return SP_OK;
+}
 /* any_cow(pml4, va, n) -> true when a page of the range is a mapped copy-on-write page (software bit 10, not writable) */
 static SpStatus h_any_cow(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
@@ -736,7 +791,7 @@ static const SpNativeDesc hw_fns[] = {
     {"ctx_new", 0, 0, 0, 0, h_ctx_new}, {"ctx_free", 1, 1, 0, 0, h_ctx_free}, {"enter", 1, 1, 0, 0, h_enter},
     {"kernel_cr3", 0, 0, 0, 0, h_kernel_cr3}, {"iopb_set", 4, 4, 0, 0, h_iopb_set}, {"set_ioapic", 1, 1, 0, 0, h_set_ioapic}, {"ioapic_rd", 1, 1, 0, 0, h_ioapic_rd}, {"ioapic_wr", 2, 2, 0, 0, h_ioapic_wr}, {"irq_mask", 2, 2, 0, 0, h_irq_mask}, {"irq_take", 0, 0, 0, 0, h_irq_take}, {"cpu_id", 0, 0, 0, 0, h_cpu_id}, {"invlpg", 1, 1, 0, 0, h_invlpg},
     {"idle", 0, 0, 0, 0, h_idle}, {"irq_count", 1, 1, 0, 0, h_irq_count}, {"set_lapic", 1, 1, 0, 0, h_set_lapic},
-    {"copy_user", 5, 5, 0, 0, h_copy_user}, {"map_user", 4, 4, 0, SP_NATIVE_ALLOCATES, h_map_user}, {"any_cow", 3, 3, 0, 0, h_any_cow}, {"count_user", 1, 1, 0, SP_NATIVE_ALLOCATES, h_count_user}, {"sysmsg", 1, 1, 0, SP_NATIVE_ALLOCATES, h_sysmsg}, {"memset", 3, 3, 0, 0, h_memset}, {"memcpy", 3, 3, 0, 0, h_memcpy}, {"str_at", 2, 2, 0, SP_NATIVE_ALLOCATES, h_str_at},
+    {"copy_user", 5, 5, 0, 0, h_copy_user}, {"map_user", 4, 4, 0, SP_NATIVE_ALLOCATES, h_map_user}, {"any_cow", 3, 3, 0, 0, h_any_cow}, {"count_user", 1, 1, 0, SP_NATIVE_ALLOCATES, h_count_user}, {"entropy_add", 1, 1, 0, 0, h_entropy_add}, {"entropy_read", 0, 0, 0, SP_NATIVE_ALLOCATES, h_entropy_read}, {"sysmsg", 1, 1, 0, SP_NATIVE_ALLOCATES, h_sysmsg}, {"memset", 3, 3, 0, 0, h_memset}, {"memcpy", 3, 3, 0, 0, h_memcpy}, {"str_at", 2, 2, 0, SP_NATIVE_ALLOCATES, h_str_at},
     {"poke_str", 2, 2, 0, 0, h_poke_str}, {"user_mem", 0, 0, 0, SP_NATIVE_ALLOCATES, h_user_mem},
     {"poweroff", 0, 0, 0, 0, h_poweroff}, {"reboot", 0, 0, 0, 0, h_reboot},
 };

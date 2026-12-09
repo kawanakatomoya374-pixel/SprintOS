@@ -17,11 +17,25 @@ import sslcore
 import netstack
 import typed
 import urtc
+import gdev
 
-# SprintOS has no entropy device, and QEMU's default CPU has no RDRAND: say so (SprintSSL refuses to invent randomness) and seed from what differs between boots.
-# The numbers handed to Linux programs (AT_RANDOM, getrandom) are therefore only as unpredictable as the clocks; a real entropy source is still to be added.
-sslcore.allow_weak_random()
-sslcore.seed(sslcore.from_str(to_string(psys.ms()) .. "/" .. to_string(urtc.now())))
+# Randomness: SprintSSL refuses to run without an entropy source. SprintOS has no entropy device, so the kernel collects the timing jitter of interrupts and system calls
+# (gdev.entropy(): a hash of the pool and a deliberately low count of bits). Wait until 256 bits are credited; if the machine is too quiet for that, say so and fall back
+# to the weak mode (seeded from the clocks): the numbers handed to Linux programs are then only as unpredictable as the clocks.
+func seed_random():
+    let got = 0
+    for round in range(200):
+        let e = gdev.entropy()
+        sslcore.add_entropy(e[1], e[0] - got if e[0] > got else 0)
+        got = e[0] if e[0] > got else got
+        if got >= 256:
+            log("entropy: " .. to_string(got) .. " bits of interrupt jitter gathered")
+            return nil
+        psys.sleep_ms(10)
+    log("entropy: only " .. to_string(got) .. " bits of jitter after 2 s: weak random numbers")
+    sslcore.allow_weak_random()
+    sslcore.seed(sslcore.from_str(to_string(psys.ms()) .. "/" .. to_string(urtc.now())))
+seed_random()
 
 const USER_BASE = 0x8000000000
 const STACK_TOP = USER_BASE + 0x7000000000     # far above the mmap area (the JVM reserves gigabytes)

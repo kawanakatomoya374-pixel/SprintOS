@@ -92,6 +92,7 @@ func send_to(pid, sender, m):
 
 # an interrupt from input `gsi` arrived: tell its driver (one message per interrupt; the input stays masked until the driver acks it)
 func handle_irq(gsi):
+    hw.entropy_add(gsi + 1000)
     let owner = k.irq_owner(gsi)
     if owner != 0:
         send_to(owner, 0, "irq\t" .. to_string(gsi))
@@ -904,6 +905,7 @@ export func trap(cpu, v):
             finish(p)
     elif v == lapic.TIMER_VECTOR:
         lapic.eoi()
+        hw.entropy_add(cpu)
         if p.handler != 0 and p.sigpend:
             p.sigpend = false
             if send_to(p.handler, p.pid, "S"):
