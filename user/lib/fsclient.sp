@@ -80,6 +80,9 @@ export class Client:
     func chmod(self, path, mode):
         self.gen += 1
         self.call("chmod\t" .. path .. "\t" .. to_string(mode))
+    func utime(self, path, atime, mtime):
+        self.gen += 1
+        self.call("utime\t" .. path .. "\t" .. ("-" if atime == nil else to_string(atime)) .. "\t" .. ("-" if mtime == nil else to_string(mtime)))
     func exists(self, path):
         return self.call("exists\t" .. path)[0] == "1"
     # names of a directory: [{kind, size, name}]

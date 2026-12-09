@@ -103,6 +103,9 @@ func handle(src, q):
     if op == "chmod":
         volume.chmod(q[1], to_int(q[2]))
         return ok()
+    if op == "utime":                          # path, atime, mtime ("-" keeps the time)
+        volume.utime(q[1], nil if q[2] == "-" else to_int(q[2]), nil if q[3] == "-" else to_int(q[3]))
+        return ok()
     if op == "exists":
         return ok("1" if volume.exists(q[1]) else "0")
     if op == "list":

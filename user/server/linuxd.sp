@@ -189,6 +189,8 @@ class Guest:
     let pid = 0
     let client = 0
     let fds = nil
+    let cx = nil              # descriptors with close-on-exec set: fd -> true (a property of the descriptor, not of the open file description)
+    let comm = nil            # the name set by prctl(PR_SET_NAME)
     let cwd = "/"
     let brk = 0
     let brk_end = 0           # the heap is mapped up to here (page aligned)
@@ -221,6 +223,7 @@ class Guest:
         self.envp = []
         self.sigs = {}
         self.fds = {}
+        self.cx = {}
         self.alloc_fd({kind: "stdin"})
         self.alloc_fd({kind: "console", fd: 1})
         self.alloc_fd({kind: "console", fd: 2})
@@ -229,6 +232,7 @@ class Guest:
         let n = start
         while self.fds[n] != nil:
             n += 1
+        self.cx[n] = nil
         self.fds[n] = f
         f.refs = 1 if f.refs == nil else f.refs + 1
         return n
@@ -870,6 +874,8 @@ func sys_read(g, a):
         return eventfd_read(g, f, a[1])
     if f.kind == "timerfd":
         return timerfd_read(g, f, a[1])
+    if f.kind == "signalfd":
+        return signalfd_read(g, f, a[1], a[2])
     if f.kind == "ptm" or f.kind == "pts":
         return pty_read(g, f, a)
     if f.kind == "pipe":
@@ -947,8 +953,21 @@ func sys_lseek(g, a):
     f.pos = p
     return p
 
+let tmpfile_n = 0
+
 func do_open(g, path, flags, mode):
     let p = abspath(g, path)
+    if (flags & 0o20200000) == 0o20200000:            # O_TMPFILE: an unnamed file in that directory: made under a private name that is unlinked at once (an open file survives its unlink)
+        tmpfile_n += 1
+        let tp = (p if p != "/" else "") .. "/.tmpfile-" .. to_string(g.pid) .. "-" .. to_string(tmpfile_n)
+        let tr = do_open(g, tp, (flags & ~0o20200000) | 0o300, mode)
+        if tr >= 0:
+            try:
+                links_changed()
+                unlink_path(tp)
+            catch e:
+                pass
+        return tr
     if verbose == "paths" or verbose == "trace":
         log("open " .. p .. " by " .. to_string(g.pid))
     if p == "/dev/null":
@@ -1015,7 +1034,14 @@ func sys_open(g, a):
     let path = cstr(g, a[0])
     if path == nil:
         return -EFAULT
-    return do_open(g, path, a[1], a[2])
+    return open_cx(g, path, a[1], a[2])
+
+# open, and mark the descriptor close-on-exec when O_CLOEXEC is given
+func open_cx(g, path, flags, mode):
+    let r = do_open(g, path, flags, mode)
+    if r >= 0 and (flags & 0o2000000) != 0:
+        g.cx[r] = true
+    return r
 
 func sys_openat(g, a):
     let path = cstr(g, a[1])
@@ -1026,13 +1052,14 @@ func sys_openat(g, a):
         if d == nil or d.kind != "dir":
             return -EBADF
         path = d.path .. "/" .. path
-    return do_open(g, path, a[2], a[3])
+    return open_cx(g, path, a[2], a[3])
 
 func sys_close(g, a):
     let f = g.fds[a[0]]
     if f == nil:
         return -EBADF
     g.fds[a[0]] = nil
+    g.cx[a[0]] = nil
     fclose(f)
     return 0
 
@@ -1045,11 +1072,13 @@ func path_ino(p):
     return h + 2
 
 # struct stat (144 bytes)
-func fill_stat(kind, size, mtime, ino):
+func fill_stat(kind, size, mtime, ino, perm = nil):
     let b = []
     for i in range(144):
         b.append(0)
     let mode = 0o40755 if kind == "dir" else (0o120777 if kind == "symlink" else 0o100644)
+    if perm != nil and perm != 0:
+        mode = (mode & ~0o7777) | (perm & 0o7777)
     put64(b, 0, 1)
     put64(b, 8, ino)
     put64(b, 16, 2 if kind == "dir" else 1)
@@ -1092,7 +1121,7 @@ func stat_path(g, p, buf, follow = true):
             return wr(g, buf, fill_stat(vk, sz, 0, path_ino(ap)))
     try:
         let st = fs.stat(ap) if follow else fs.lstat(ap)
-        return wr(g, buf, fill_stat(st.kind, st.size, st.mtime, path_ino(ap)))
+        return wr(g, buf, fill_stat(st.kind, st.size, st.mtime, path_ino(ap), st.mode))
     catch e:
         return -errno_of(e.kind)
 
@@ -1326,6 +1355,7 @@ func sys_dup2(g, a):
     if a[0] != a[1]:
         let old = g.fds[a[1]]
         g.fds[a[1]] = f
+        g.cx[a[1]] = nil
         f.refs += 1
         if old != nil:
             fclose(old)
@@ -1336,7 +1366,15 @@ func sys_fcntl(g, a):
         return -EBADF
     let f = g.fds[a[0]]
     if a[1] == 0 or a[1] == 1030:       # F_DUPFD, F_DUPFD_CLOEXEC
-        return g.alloc_fd(f, a[2])
+        let nfd = g.alloc_fd(f, a[2])
+        if a[1] == 1030:
+            g.cx[nfd] = true
+        return nfd
+    if a[1] == 1:                       # F_GETFD
+        return 1 if g.cx[a[0]] == true else 0
+    if a[1] == 2:                       # F_SETFD
+        g.cx[a[0]] = true if (a[2] & 1) != 0 else nil
+        return 0
     if a[1] == 3:                       # F_GETFL: the access mode and O_NONBLOCK
         let acc = 0
         if f.kind == "file":
@@ -2102,6 +2140,9 @@ func sys_pipe(g, a):
         b.append(0)
     put32(b, 0, r)
     put32(b, 4, w)
+    if (a[1] & 0o2000000) != 0:
+        g.cx[r] = true
+        g.cx[w] = true
     return wr(g, a[0], sslcore.concat([b]))
 
 # ---- pseudo terminals ----
@@ -2523,6 +2564,8 @@ func do_fork(g, sp, tls):
         if f != nil:
             c.fds[fd] = f
             f.refs += 1
+    for fd in keys(g.cx):
+        c.cx[fd] = g.cx[fd]
     guests[pid] = c
     tmap[pid] = c
     g.children[pid] = true
@@ -2751,6 +2794,12 @@ func sys_execve(g, a):
     for sg in keys(g.sigs):
         if g.sigs[sg][0] > 1:
             g.sigs[sg] = nil                  # handlers do not survive execve (ignored signals stay ignored)
+    for fd in keys(g.cx):
+        let cf = g.fds[fd]
+        if cf != nil and g.cx[fd] == true:
+            g.fds[fd] = nil
+            fclose(cf)
+    g.cx = {}
     lx.reset(g.pid)
     let r = setup_image(g.pid, img, p, argv, envp, g)
     if verbose:
@@ -3865,7 +3914,10 @@ func sys_faccessat2(g, a):
 func sys_dup3(g, a):
     if a[0] == a[1]:
         return -EINVAL
-    return sys_dup2(g, a)
+    let r = sys_dup2(g, a)
+    if r >= 0 and (a[2] & 0o2000000) != 0:
+        g.cx[r] = true
+    return r
 
 func sys_statx(g, a):
     let path = cstr(g, a[1])
@@ -3946,6 +3998,18 @@ func sys_clock_getres(g, a):
     return 0
 
 func sys_prctl(g, a):
+    if a[0] == 15:                    # PR_SET_NAME: the thread name, 15 characters
+        g.comm = cstr(g, a[1])
+        return 0
+    if a[0] == 16:                    # PR_GET_NAME
+        let n = g.comm ?? "linux"
+        let b = []
+        for i in range(16):
+            b.append(0)
+        let t = sslcore.from_str(n)
+        for i in range(imin(len(t), 15)):
+            b[i] = t[i]
+        return wr(g, a[1], sslcore.concat([b]))
     return 0
 
 func sys_getgroups(g, a):
@@ -3971,6 +4035,7 @@ func sys_close_range(g, a):
         let f = g.fds[fd]
         if f != nil:
             g.fds[fd] = nil
+            g.cx[fd] = nil
             fclose(f)
     return 0
 
@@ -4015,6 +4080,266 @@ func sys_copy_file_range(g, a):
 
 func sys_noop_ok(g, a):
     return 0
+
+# ================= more everyday system calls: attributes, times, locks, priorities, capabilities, signalfd, mmsg, splice =================
+func path_of_fd_or_path(g, dirfd, pathaddr, flags):
+    if pathaddr != 0:
+        let path = cstr(g, pathaddr)
+        if path == nil:
+            return -EFAULT
+        if path == "" and (flags & 0x1000) != 0 and i32(dirfd) != AT_FDCWD:    # AT_EMPTY_PATH: the descriptor itself
+            let f = g.fds[i32(dirfd)]
+            return f.path if f != nil and f.path != nil else -EBADF
+        let p = at_path(g, dirfd, path, (flags & 0x100) == 0)
+        return p if p != nil else -EBADF
+    let f = g.fds[i32(dirfd)]
+    if f == nil:
+        return -EBADF
+    return f.path if f.path != nil else -EINVAL
+
+func do_chmod(p, mode):
+    try:
+        links_changed()
+        fs.chmod(p, mode & 0o7777)
+    catch e:
+        return -errno_of(e.kind)
+    return 0
+
+func sys_chmod(g, a):
+    let p = path_of_fd_or_path(g, AT_FDCWD, a[0], 0)
+    return p if type(p) == "int" else do_chmod(p, a[1])
+
+func sys_fchmod(g, a):
+    let f = g.fds[a[0]]
+    if f == nil:
+        return -EBADF
+    if f.path == nil:
+        return 0
+    return do_chmod(f.path, a[1])
+
+func sys_fchmodat(g, a):
+    let p = path_of_fd_or_path(g, a[0], a[1], 0)
+    return p if type(p) == "int" else do_chmod(p, a[2])
+
+func do_utime(p, at, mt):
+    try:
+        links_changed()
+        fs.utime(p, at, mt)
+    catch e:
+        return -errno_of(e.kind)
+    return 0
+
+const UTIME_NOW = 0x3fffffff
+const UTIME_OMIT = 0x3ffffffe
+
+# utimensat(dirfd, path, times[2], flags)
+func sys_utimensat(g, a):
+    let p = path_of_fd_or_path(g, a[0], a[1], a[3])
+    if type(p) == "int":
+        return p
+    let now = now_us() // 1000000
+    let at = now
+    let mt = now
+    if a[2] != 0:
+        let tb = rd(g, a[2], 32)
+        if tb == nil:
+            return -EFAULT
+        at = u64(tb, 0)
+        mt = u64(tb, 16)
+        let an = u64(tb, 8)
+        let mn = u64(tb, 24)
+        if an == UTIME_NOW:
+            at = now
+        elif an == UTIME_OMIT:
+            at = nil
+        if mn == UTIME_NOW:
+            mt = now
+        elif mn == UTIME_OMIT:
+            mt = nil
+    return do_utime(p, at, mt)
+
+# utimes(path, struct timeval[2])
+func sys_utimes(g, a):
+    let p = path_of_fd_or_path(g, AT_FDCWD, a[0], 0)
+    if type(p) == "int":
+        return p
+    let now = now_us() // 1000000
+    if a[1] == 0:
+        return do_utime(p, now, now)
+    let tb = rd(g, a[1], 32)
+    if tb == nil:
+        return -EFAULT
+    return do_utime(p, u64(tb, 0), u64(tb, 16))
+
+# utime(path, struct utimbuf{actime, modtime})
+func sys_utime(g, a):
+    let p = path_of_fd_or_path(g, AT_FDCWD, a[0], 0)
+    if type(p) == "int":
+        return p
+    let now = now_us() // 1000000
+    if a[1] == 0:
+        return do_utime(p, now, now)
+    let tb = rd(g, a[1], 16)
+    if tb == nil:
+        return -EFAULT
+    return do_utime(p, u64(tb, 0), u64(tb, 8))
+
+func sys_getpriority(g, a):
+    return 20                          # the kernel's encoding of nice 0
+
+func sys_sched_getparam(g, a):
+    if a[1] != 0:
+        wr(g, a[1], sslcore.concat([[0, 0, 0, 0]]))
+    return 0
+
+# capabilities: the program runs as root with every capability
+func sys_capget(g, a):
+    if a[1] == 0:
+        return 0
+    let b = []
+    for i in range(24):
+        b.append(0)
+    for w in [0, 12]:                  # effective and permitted of both 32-bit words: all capabilities
+        for i in range(8):
+            b[w + i] = 255
+    wr(g, a[1], sslcore.concat([b]))
+    return 0
+
+# extended attributes are not stored
+func sys_xattr_set(g, a):
+    return -95                         # ENOTSUP
+
+func sys_xattr_get(g, a):
+    return -61                         # ENODATA
+
+func sys_xattr_list(g, a):
+    return 0
+
+func sys_membarrier(g, a):
+    return 0
+
+# ---- signalfd: signals read as records ----
+func signalfd_avail(f):
+    let gg = f.guest
+    return ((tpend[cur_tid] ?? 0) | gg.pend) & f.mask
+
+func signalfd_read(g, f, buf, n):
+    if n < 128:
+        return -EINVAL
+    let tid = cur_tid
+    func check():
+        let avail = ((tpend[tid] ?? 0) | g.pend) & f.mask
+        if avail == 0:
+            return nil
+        let out = []
+        let got = 0
+        for sig in range(1, 65):
+            if got * 128 + 128 > n:
+                break
+            if (avail & sigbit(sig)) != 0:
+                if (tpend[tid] ?? 0) & sigbit(sig) != 0:
+                    tpend[tid] = tpend[tid] & ~sigbit(sig)
+                else:
+                    g.pend = g.pend & ~sigbit(sig)
+                let si = []
+                for i in range(128):
+                    si.append(0)
+                put32(si, 0, sig)
+                put32(si, 12, g.pid)             # ssi_pid: the sender is not tracked
+                out.append(si)
+                got += 1
+        if got == 0:
+            return nil
+        let e = wr(g, buf, sslcore.concat(out))
+        return e if e < 0 else got * 128
+    let r = check()
+    if r != nil:
+        return r
+    if f.nonblock:
+        return -EAGAIN
+    waiters.append([tid, check, 0, -EAGAIN])
+    blocked[tid] = () => cancel_waiter(tid)
+    return nil
+
+# signalfd4(fd, mask, size, flags)
+func sys_signalfd4(g, a):
+    let mb = rd(g, a[1], 8)
+    if mb == nil:
+        return -EFAULT
+    let mask = u64(mb, 0)
+    let fd = i32(a[0])
+    if fd != -1:
+        let f = g.fds[fd]
+        if f == nil or f.kind != "signalfd":
+            return -EINVAL
+        f.mask = mask
+        return fd
+    let nfd = g.alloc_fd({kind: "signalfd", mask: mask, guest: g, nonblock: (a[3] & 0o4000) != 0})
+    if (a[3] & 0o2000000) != 0:
+        g.cx[nfd] = true
+    return nfd
+
+# sendmmsg / recvmmsg: struct mmsghdr = msghdr (56 bytes) + msg_len (4 bytes), 64 bytes in all
+func sys_sendmmsg(g, a):
+    let n = imin(a[2], 1024)
+    for i in range(n):
+        let r = sys_sendmsg(g, [a[0], a[1] + 64 * i, a[3]])
+        if r == nil:
+            return nil                 # the call blocked: it is retried as a whole
+        if r < 0:
+            return i if i > 0 else r
+        let lb = []
+        for k in range(4):
+            lb.append(0)
+        put32(lb, 0, r)
+        wr(g, a[1] + 64 * i + 56, sslcore.concat([lb]))
+    return n
+
+func sys_recvmmsg(g, a):
+    let n = imin(a[2], 1024)
+    for i in range(n):
+        let r = sys_recvmsg(g, [a[0], a[1] + 64 * i, (a[3] | 0x40) if i > 0 else a[3]])
+        if r == nil:
+            return nil
+        if r < 0:
+            return i if i > 0 else r
+        let lb = []
+        for k in range(4):
+            lb.append(0)
+        put32(lb, 0, r)
+        wr(g, a[1] + 64 * i + 56, sslcore.concat([lb]))
+    return n
+
+# splice(fd_in, off_in, fd_out, off_out, len, flags): the bytes go through linuxd
+func sys_splice(g, a):
+    let inp = g.fds[a[0]]
+    let out = g.fds[a[2]]
+    if inp == nil or out == nil:
+        return -EBADF
+    let off = -1
+    if a[1] != 0:
+        let ob = rd(g, a[1], 8)
+        if ob == nil:
+            return -EFAULT
+        off = u64(ob, 0)
+    let data = do_read(g, inp, a[4], off)
+    if type(data) == "int":
+        return data
+    let r = do_write(g, out, data)
+    if r < 0:
+        return r
+    if a[1] != 0:
+        let nb = []
+        for i in range(8):
+            nb.append(0)
+        put64(nb, 0, off + r)
+        wr(g, a[1], sslcore.concat([nb]))
+    elif inp.kind == "file":
+        inp.pos += r
+    return r
+
+func sys_rt_tgsigqueueinfo(g, a):
+    return sys_tgkill(g, [a[0], a[1], a[2]])
 
 # ---- readiness: poll, select, epoll, eventfd ----
 const POLLIN = 1
@@ -4202,6 +4527,8 @@ func fd_ready(f):
     if k == "timerfd":
         timerfd_update(f)
         return POLLIN if f.count > 0 else 0
+    if k == "signalfd":
+        return POLLIN if signalfd_avail(f) != 0 else 0
     if k == "epoll":
         return POLLIN if len(epoll_ready(f, 1)) > 0 else 0
     if k == "sock":
@@ -4452,7 +4779,7 @@ func sys_epoll_wait(g, a):
     return block(check, t, 0, watch)
 
 func sys_eventfd(g, a):
-    return g.alloc_fd({kind: "eventfd", count: a[0], sem: (a[1] & 1) != 0})
+    return g.alloc_fd({kind: "eventfd", count: a[0], sem: (a[1] & 1) != 0, nonblock: (a[1] & 0o4000) != 0})
 
 func eventfd_read(g, f, buf):
     func check():
@@ -4466,6 +4793,8 @@ func eventfd_read(g, f, buf):
         put64(b, 0, v)
         wr(g, buf, sslcore.concat([b]))
         return 8
+    if f.count == 0 and (f.nonblock ?? false):
+        return -11
     return block(check, -1, 0, () => [f])
 
 
@@ -5219,7 +5548,10 @@ func sys_socket(g, a):
     let t = a[1] & 15
     if t != 1 and t != 2:
         return -93
-    return g.alloc_fd(new_sock(a[0], a[1], 0))
+    let sfd = g.alloc_fd(new_sock(a[0], a[1], 0))
+    if (a[1] & 0o2000000) != 0:
+        g.cx[sfd] = true
+    return sfd
 
 func sys_socketpair(g, a):
     if a[0] != AF_UNIX:
@@ -5867,7 +6199,7 @@ func sys_memfd_create(g, a):
 # inotify: the descriptor exists and can be polled, but nothing ever changes under it (Firefox only wants it not to fail)
 let inotify_wd = 0
 func sys_inotify_init(g, a):
-    return g.alloc_fd({kind: "eventfd", count: 0, sem: false})
+    return g.alloc_fd({kind: "eventfd", count: 0, sem: false, nonblock: (a[0] & 0o4000) != 0})
 func sys_inotify_add_watch(g, a):
     inotify_wd += 1
     return inotify_wd
@@ -6074,8 +6406,8 @@ func setup():
     table[76] = sys_truncate
     table[81] = sys_fchdir
     table[85] = sys_creat
-    table[90] = sys_noop_ok
-    table[91] = sys_noop_ok
+    table[90] = sys_chmod
+    table[91] = sys_fchmod
     table[92] = sys_noop_ok
     table[93] = sys_noop_ok
     table[95] = sys_umask
@@ -6103,17 +6435,17 @@ func setup():
     table[229] = sys_clock_getres
     table[232] = sys_epoll_wait
     table[233] = sys_epoll_ctl
-    table[235] = sys_noop_ok
+    table[235] = sys_utimes
     table[258] = sys_mkdirat
     table[260] = sys_noop_ok
     table[263] = sys_unlinkat
     table[264] = sys_renameat
     table[267] = sys_readlinkat
-    table[268] = sys_noop_ok
+    table[268] = sys_fchmodat
     table[270] = sys_pselect6
     table[271] = sys_ppoll
     table[277] = sys_noop_ok
-    table[280] = sys_noop_ok
+    table[280] = sys_utimensat
     table[281] = sys_epoll_wait
     table[284] = sys_eventfd
     table[285] = sys_fallocate
@@ -6133,6 +6465,41 @@ func setup():
     table[436] = sys_close_range
     table[439] = sys_faccessat2
     table[452] = sys_noop_ok
+    table[132] = sys_utime
+    table[140] = sys_getpriority
+    table[141] = sys_noop_ok
+    table[142] = sys_noop_ok
+    table[143] = sys_sched_getparam
+    table[144] = sys_noop_ok
+    table[145] = sys_noop_ok
+    table[149] = sys_noop_ok           # mlock, munlock, mlockall, munlockall, mlock2: memory is never swapped
+    table[150] = sys_noop_ok
+    table[151] = sys_noop_ok
+    table[152] = sys_noop_ok
+    table[325] = sys_noop_ok
+    table[94] = sys_noop_ok            # lchown
+    table[114] = sys_noop_ok           # setregid, setresuid, setresgid, setgroups: the program is root
+    table[116] = sys_noop_ok
+    table[117] = sys_noop_ok
+    table[119] = sys_noop_ok
+    table[125] = sys_capget
+    table[126] = sys_noop_ok
+    table[251] = sys_noop_ok           # ioprio_set / get
+    table[252] = sys_noop_ok
+    table[306] = sys_noop_ok           # syncfs
+    table[324] = sys_membarrier
+    for xn in [188, 189, 190]:
+        table[xn] = sys_xattr_set
+    for xn in [191, 192, 193, 197, 198, 199]:
+        table[xn] = sys_xattr_get
+    for xn in [194, 195, 196]:
+        table[xn] = sys_xattr_list
+    table[282] = (g, a) => sys_signalfd4(g, [a[0], a[1], a[2], 0])
+    table[289] = sys_signalfd4
+    table[299] = sys_recvmmsg
+    table[307] = sys_sendmmsg
+    table[275] = sys_splice
+    table[297] = sys_rt_tgsigqueueinfo
 
 # one forwarded system call of guest `g`
 func serve_call(g, text):
