@@ -16,6 +16,12 @@ import fsclient
 import sslcore
 import netstack
 import typed
+import urtc
+
+# SprintOS has no entropy device, and QEMU's default CPU has no RDRAND: say so (SprintSSL refuses to invent randomness) and seed from what differs between boots.
+# The numbers handed to Linux programs (AT_RANDOM, getrandom) are therefore only as unpredictable as the clocks; a real entropy source is still to be added.
+sslcore.allow_weak_random()
+sslcore.seed(sslcore.from_str(to_string(psys.ms()) .. "/" .. to_string(urtc.now())))
 
 const USER_BASE = 0x8000000000
 const STACK_TOP = USER_BASE + 0x7000000000     # far above the mmap area (the JVM reserves gigabytes)

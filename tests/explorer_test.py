@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The file manager. Part 1: init=exptest runs stdlib/explorer.sp on the real file system server (a SprintFS disk made on the host) with synthetic events: a binary file
 (70000 bytes) is copied, a text file moved and renamed, a folder deleted after the confirmation; the host then checks the disk with fsck and reads the files back.
-Part 2: the desktop image with the same kind of disk: a double click on the Explorer icon starts the explorer process, which opens a window through guid and lists the disk."""
+Part 2: the desktop image with the same kind of disk: a click on the Explorer icon in the dock starts the explorer process, which opens a window through guid and lists the disk."""
 import os, socket, subprocess, sys, tempfile, time
 IMG, DESK = sys.argv[1], sys.argv[2]
 SP = os.environ.get("SPRINT", "build/sprint")
@@ -64,14 +64,14 @@ try:
     for _ in range(400):
         if "[guid] ready" in log(): break
         time.sleep(0.2)
-    for _ in range(12): c("mouse_move -60 -45", 0.05)
-    c("mouse_move 30 495", 0.3)
-    for _ in range(2):
-        c("mouse_button 1", 0.08); c("mouse_button 0", 0.08)
+    for _ in range(16): c("mouse_move -64 -48", 0.05)      # (no pointer acceleration: the corner clamps at (0, 0))
+    c("mouse_move 624 752", 0.3)                            # the dock's Explorer icon (13th: 288 + 28 * 12); one click starts it, a second would minimize its window
+    c("mouse_move 1 0", 0.3)
+    c("mouse_button 1", 0.15); c("mouse_button 0", 0.15)
     for _ in range(100):
         if "[explorer] window open" in log(): break
         time.sleep(0.2)
-    check("[guid] open Explorer" in log(), "a double click on the Explorer icon starts it")
+    check("[guid] open Explorer" in log(), "a click on the Explorer icon in the dock starts it")
     check("[explorer] window open, 2 entries in /" in log(), "the explorer process opened a window through guid and listed the disk (2 entries)")
     c("screendump " + os.path.join(OUT, "explorer.ppm"), 1.5)
     data = open(os.path.join(OUT, "explorer.ppm"), "rb").read()

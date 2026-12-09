@@ -10,6 +10,7 @@
 #include <string.h>
 
 extern char _end[];
+extern char __image_start[];
 extern uint64_t mbi_ptr;
 extern int __libc_start_main(int (*)(int, char **, char **), int, char **, void (*)(void), void (*)(void), void (*)(void));
 
@@ -236,8 +237,16 @@ static void carve_user_memory(void) {
     uint64_t have = 0;
     for (int i = 0; i < g_nfree; i++) have += g_free[i].len;
     uint64_t take = have > keep ? have - keep : 0;
+    /* user pages never come from the kernel image (a loader may leave it inside what the memory map calls free; a UEFI loader puts it high up) */
+    uint64_t img_lo = (uint64_t)(uintptr_t)__image_start & ~(uint64_t)(PAGE - 1);
+    uint64_t img_end = ((uint64_t)(uintptr_t)_end + PAGE - 1) & ~(uint64_t)(PAGE - 1);
     for (int i = g_nfree - 1; i >= 0 && take > 0; i--) {
+        uint64_t top = g_free[i].start + g_free[i].len;
         uint64_t n = g_free[i].len < take ? g_free[i].len : take;
+        if (top > img_lo && top - n < img_end) {            /* the piece would touch the image: use the part above it, or none */
+            if (top <= img_end) continue;
+            n = top - img_end;
+        }
         uint64_t start = g_free[i].start + g_free[i].len - n;
         if (g_nuser_mem < 64) {
             g_user_mem[g_nuser_mem].start = start;
@@ -406,7 +415,6 @@ static void add_free(uint64_t lo, uint64_t hi, const Excl *ex, int n) {
     }
 }
 
-extern char __image_start[];
 static void parse_boot_info(uint64_t mbi) {
     uint32_t total = *(uint32_t *)(uintptr_t)mbi;
     Excl ex[2];
@@ -553,9 +561,9 @@ __attribute__((noreturn)) void kmain(uint64_t mbi) {
     carve_user_memory();
     upage_init();
     {
-        char b[128];
-        int k = snprintf(b, sizeof b, "[kernel] %lu MiB free, tsc %lu MHz, fb %ux%u\n", (unsigned long)(g_mem_total >> 20),
-                         (unsigned long)(g_tsc_hz / 1000000), g_fb.width, g_fb.height);
+        char b[200];
+        int k = snprintf(b, sizeof b, "[kernel] %lu MiB free, tsc %lu MHz, fb %ux%u, image end %lx, user memory from %lx\n", (unsigned long)(g_mem_total >> 20),
+                         (unsigned long)(g_tsc_hz / 1000000), g_fb.width, g_fb.height, (unsigned long)(uintptr_t)_end, g_nuser_mem ? (unsigned long)g_user_mem[g_nuser_mem - 1].start : 0ul);
         serial_write(b, (size_t)k);
     }
     /* the process image musl expects: argc, argv, envp, auxv */

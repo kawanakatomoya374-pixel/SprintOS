@@ -75,9 +75,10 @@ static SpStatus h_outl(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
         return SP_OK;                                                                          \
     }
 extern char _end[];
+extern char __image_start[];
 /* a write by a native function into the kernel's own image (its code, data, stacks) is a bug in the caller: stop where it happens */
 static void guard_dest(const char *who, uint64_t a, uint64_t n) {
-    uint64_t lo = 0x100000u, hi = (uint64_t)(uintptr_t)_end;
+    uint64_t lo = (uint64_t)(uintptr_t)__image_start, hi = (uint64_t)(uintptr_t)_end;
     if (n != 0 && a < hi && a + n > lo) {
         kernel_note_hex(who, (unsigned long)a);
         kernel_note_hex("  length", (unsigned long)n);
