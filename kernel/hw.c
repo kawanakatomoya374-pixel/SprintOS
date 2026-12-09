@@ -537,6 +537,29 @@ static SpStatus h_map_user(SpVM *vm, int argc, const SpValue *argv, SpValue *ret
     if (failed) (void)sp_array_push(vm, *ret, sp_int(-1));
     return SP_OK;
 }
+/* count_user(pml4) -> [frames, tables]: frames mapped (or PROT_NONE) in the user half that belong to the process (device pages not counted), and page-table pages */
+static void count_walk(uint64_t t, int level, uint64_t *frames, uint64_t *tables) {
+    for (int i = (level == 3 ? 1 : 0); i < 512; i++) {
+        uint64_t e = ((const uint64_t *)(uintptr_t)t)[i];
+        if (level == 0) {
+            if ((e & 1u) || (e & (1ull << 11))) { if (!(e & (1ull << 9))) (*frames)++; }
+        } else if (e & 1u) {
+            (*tables)++;
+            count_walk(e & 0x000FFFFFFFFFF000ull, level - 1, frames, tables);
+        }
+    }
+}
+static SpStatus h_count_user(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    ARG_INT(0, root);
+    uint64_t fr = 0, tb = 1;
+    count_walk((uint64_t)root, 3, &fr, &tb);
+    SpStatus st = sp_new_array(vm, 2, ret);
+    if (st != SP_OK) return st;
+    (void)sp_array_push(vm, *ret, sp_int((int64_t)fr));
+    (void)sp_array_push(vm, *ret, sp_int((int64_t)tb));
+    return SP_OK;
+}
 /* any_cow(pml4, va, n) -> true when a page of the range is a mapped copy-on-write page (software bit 10, not writable) */
 static SpStatus h_any_cow(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
@@ -712,7 +735,7 @@ static const SpNativeDesc hw_fns[] = {
     {"ctx_new", 0, 0, 0, 0, h_ctx_new}, {"ctx_free", 1, 1, 0, 0, h_ctx_free}, {"enter", 1, 1, 0, 0, h_enter},
     {"kernel_cr3", 0, 0, 0, 0, h_kernel_cr3}, {"iopb_set", 4, 4, 0, 0, h_iopb_set}, {"set_ioapic", 1, 1, 0, 0, h_set_ioapic}, {"ioapic_rd", 1, 1, 0, 0, h_ioapic_rd}, {"ioapic_wr", 2, 2, 0, 0, h_ioapic_wr}, {"irq_mask", 2, 2, 0, 0, h_irq_mask}, {"irq_take", 0, 0, 0, 0, h_irq_take}, {"cpu_id", 0, 0, 0, 0, h_cpu_id}, {"invlpg", 1, 1, 0, 0, h_invlpg},
     {"idle", 0, 0, 0, 0, h_idle}, {"irq_count", 1, 1, 0, 0, h_irq_count}, {"set_lapic", 1, 1, 0, 0, h_set_lapic},
-    {"copy_user", 5, 5, 0, 0, h_copy_user}, {"map_user", 4, 4, 0, SP_NATIVE_ALLOCATES, h_map_user}, {"any_cow", 3, 3, 0, 0, h_any_cow}, {"sysmsg", 1, 1, 0, SP_NATIVE_ALLOCATES, h_sysmsg}, {"memset", 3, 3, 0, 0, h_memset}, {"memcpy", 3, 3, 0, 0, h_memcpy}, {"str_at", 2, 2, 0, SP_NATIVE_ALLOCATES, h_str_at},
+    {"copy_user", 5, 5, 0, 0, h_copy_user}, {"map_user", 4, 4, 0, SP_NATIVE_ALLOCATES, h_map_user}, {"any_cow", 3, 3, 0, 0, h_any_cow}, {"count_user", 1, 1, 0, SP_NATIVE_ALLOCATES, h_count_user}, {"sysmsg", 1, 1, 0, SP_NATIVE_ALLOCATES, h_sysmsg}, {"memset", 3, 3, 0, 0, h_memset}, {"memcpy", 3, 3, 0, 0, h_memcpy}, {"str_at", 2, 2, 0, SP_NATIVE_ALLOCATES, h_str_at},
     {"poke_str", 2, 2, 0, 0, h_poke_str}, {"user_mem", 0, 0, 0, SP_NATIVE_ALLOCATES, h_user_mem},
     {"poweroff", 0, 0, 0, 0, h_poweroff}, {"reboot", 0, 0, 0, 0, h_reboot},
 };

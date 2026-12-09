@@ -782,7 +782,7 @@ func proc_states():
     let line = ""
     for pid in order:
         let q = procs[pid]
-        line = line .. " " .. to_string(q.pid) .. ":" .. q.name .. "/" .. q.state .. ("(" .. to_string(len(q.inbox)) .. " msgs)" if len(q.inbox) > 0 else "")
+        line = line .. " " .. to_string(q.pid) .. ":" .. q.name .. "/" .. q.state .. "[" .. to_string(hw.count_user(q.space.pml4)[0] * 4) .. "K]" .. ("(" .. to_string(len(q.inbox)) .. " msgs)" if len(q.inbox) > 0 else "")
     return line
 
 # wake any sleeper whose time has come; true when some process is runnable now
