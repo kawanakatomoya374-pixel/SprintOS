@@ -33,6 +33,9 @@ export class Window:
     func present(self):
         ipc.canvas_to_shm(self.canvas, self.seg[1])
         self.conn.send("present\t" .. to_string(self.id))
+    # ask guid for key down / up events ({type: "scan", code: set-1 scan code | 256 if extended, down}) while this window has the focus
+    func raw(self, on):
+        self.conn.send("raw\t" .. to_string(self.id) .. "\t" .. ("1" if on else "0"))
     func set_title(self, title):
         self.conn.send("title\t" .. to_string(self.id) .. "\t" .. title)
     # the events waiting for this window (without blocking)
@@ -74,6 +77,9 @@ export class Conn:
             e.key = f[3]
         elif e.type == "text":
             e.text = f[3]
+        elif e.type == "scan":
+            e.code = to_int(f[3])
+            e.down = f[4] == "1"      # key down / up of a window that asked for raw keys (win.raw(true))
         self.events.append(e)
         return nil
     # reads waiting messages (all of them, or, with block = true, until a reply arrives); returns the reply fields or nil

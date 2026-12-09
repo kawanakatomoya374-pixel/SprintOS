@@ -20,7 +20,7 @@ OSKOBJ   := $(patsubst %.c,$(OSB)/k/%.o,$(OSKSRC)) $(OSB)/k/bundled.o $(OSB)/boo
 OSUOBJ   := $(patsubst %.c,$(OSB)/u/%.o,$(OSUSRC)) $(OSB)/u/bundled.o
 OSKSP    := $(sort $(wildcard os/sprint/*.sp))
 # os/user is sorted into folders (server, lib, app, system, test) and the device drivers live in drivers/ (they need nothing but uio); modules are still found by file name alone, so a name may be used once
-OSUSP    := $(sort $(wildcard os/user/*/*.sp) $(wildcard drivers/*.sp))
+OSUSP    := $(sort $(wildcard os/user/*/*.sp) $(wildcard drivers/*.sp) $(wildcard examples/doom/doom_*.sp))
 ifneq ($(words $(sort $(notdir $(OSUSP)))),$(words $(OSUSP)))
 $(error two files in os/user have the same name: $(filter-out $(sort $(notdir $(OSUSP))),$(notdir $(OSUSP))))
 endif
@@ -102,6 +102,9 @@ OS_MENU  := 3;Sprint OS desktop|init=boot;Sprint OS self-test (serial log)|init=
 # ---- the same kernel booted by the bootloader written in Sprint (os/boot/sprintboot.sp): a raw disk image, no GRUB ----
 $(OSB)/sprintos.img: $(OSB)/kernel.elf os/boot/sprintboot.sp os/boot/bios_loader.sp os/boot/elf32.sp os/boot/boot_menu.sp stdlib/asm.sp $(BUILD)/sprint
 	$(BUILD)/sprint run --allow-read=$(OSB) --allow-write=$(OSB) os/boot/sprintboot.sp $(OSB)/kernel32.elf $@ '$(OS_MENU)'
+# the Doom image: boots into init=doomboot (the desktop with the Doom client started), for `make os-doom-test`
+$(OSB)/sprintos-doom.img: $(OSB)/kernel.elf os/boot/sprintboot.sp os/boot/bios_loader.sp os/boot/elf32.sp os/boot/boot_menu.sp stdlib/asm.sp $(BUILD)/sprint
+	$(BUILD)/sprint run --allow-read=$(OSB) --allow-write=$(OSB) os/boot/sprintboot.sp $(OSB)/kernel32.elf $@ "init=doomboot"
 $(OSB)/sprintos-test.img: $(OSB)/kernel.elf os/boot/sprintboot.sp os/boot/bios_loader.sp os/boot/elf32.sp os/boot/boot_menu.sp stdlib/asm.sp $(BUILD)/sprint
 	$(BUILD)/sprint run --allow-read=$(OSB) --allow-write=$(OSB) os/boot/sprintboot.sp $(OSB)/kernel32.elf $@ "init=init"
 

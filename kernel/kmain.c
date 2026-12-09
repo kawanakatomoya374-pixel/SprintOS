@@ -457,7 +457,7 @@ static SpStatus os_loader(void *ud, const char *name, const char **src, size_t *
     (void)ud;
     const BundledMod *b = bundled_find(name, strlen(name));
     if (!b) return SP_E_IMPORT;
-    *src = b->src;
+    *src = (const char *)b->src;
     *len = b->len;
     *path = b->name;
     return SP_OK;

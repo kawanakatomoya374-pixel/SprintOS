@@ -623,7 +623,7 @@ func remote_open(src, q):
     let seg = ipc.shm_open(to_int(q[4]))
     if seg[1] < w * h * 4:
         return "err\tEINVAL\tbuffer too small"
-    let win = {id: next_win, pid: src, w: w, h: h, canvas: gfx.canvas(w, h, 0x000000), seg: seg, view: nil, frame: nil}
+    let win = {id: next_win, pid: src, w: w, h: h, canvas: gfx.canvas(w, h, 0x000000), seg: seg, view: nil, frame: nil, raw: false}
     next_win += 1
     ipc.shm_to_canvas(seg[0], win.canvas)
     win.view = RemoteView(win)
@@ -655,6 +655,8 @@ func serve(src, text):
     elif q[0] == "title":
         win.frame.title = q[2]
         desk.redraw()
+    elif q[0] == "raw":
+        win.raw = len(q) > 2 and q[2] == "1"      # key down / up events (scan codes) of the focused window, for games
     elif q[0] == "close":
         ipc.shm_close(win.seg[0])
         remote[q[1]] = nil
@@ -1265,6 +1267,11 @@ func glwin_message(q):
 
 # raw keyboard and mouse movement go to the focused game window
 func glwin_input(e):
+    if e.type == "scan":
+        for k in remote:
+            let win = remote[k]
+            if win.raw and win.view != nil and win.view.app != nil and win.view.app.focus == win.view:
+                send_event(win, "scan\t" .. to_string(e.code | (256 if e.ext else 0)) .. "\t" .. ("1" if e.down else "0"))
     for v in glwins:
         if v.frame != nil and v.app != nil and v.app.focus == v:
             if e.type == "scan":

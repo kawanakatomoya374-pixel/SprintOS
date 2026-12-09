@@ -1,0 +1,21 @@
+# the boot program of the Doom image: the same servers as boot.sp, then the Doom client once the desktop is up
+import psys as sys
+import ipc
+let fsd = sys.spawn("fsd")
+print("boot: fsd is pid", fsd)
+let gpud = sys.spawn("gpud")
+print("boot: gpud is pid", gpud)
+let inputd = sys.spawn("inputd")
+print("boot: inputd is pid", inputd)
+let d = sys.spawn("guid")
+print("boot: guid is pid", d)
+sys.sleep_ms(2500)
+let g = sys.spawn("doom")
+print("boot: doom is pid", g)
+print("boot: guid exited with", sys.wait(d))
+ipc.send(fsd, "quit")
+ipc.send(gpud, "quit")
+ipc.send(inputd, "quit")
+print("boot: fsd exited with", sys.wait(fsd))
+print("boot: gpud exited with", sys.wait(gpud))
+print("boot: inputd exited with", sys.wait(inputd))
