@@ -73,7 +73,7 @@ func add_var(img, name, guid, attrs, data, time):
     let end = 0x48 + get32(img, 0x58)
     let ns = 2 * (len(name) + 1)
     if p + 60 + ns + len(data) > end:
-        throw error("MemoryError", "the variable store is full")
+        throw error("OutOfMemory", "the variable store is full")
     for i in range(p, p + 60 + ns + len(data)):
         if img[i] != 0xff:
             throw error("ValueError", "the variable store is not empty where the next variable goes (is this an edk2 store?)")

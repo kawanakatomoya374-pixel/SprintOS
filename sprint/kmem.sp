@@ -8,7 +8,7 @@ export func init():
 export func alloc():
     let a = k.page_alloc()
     if a == 0:
-        throw error("MemoryError", "kernel: out of physical pages")
+        throw error("OutOfMemory", "kernel: out of physical pages")
     return a
 
 export func release(a):

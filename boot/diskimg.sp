@@ -125,7 +125,7 @@ export class Disk:
     func alloc(self, n):
         let first = self.next_cluster
         if first + n >= self.nclusters + 2:
-            throw error("MemoryError", "the FAT32 volume is full")
+            throw error("OutOfMemory", "the FAT32 volume is full")
         for i in range(n):
             let c = first + i
             self.fat_set(c, 0x0fffffff if i == n - 1 else c + 1)
@@ -140,7 +140,7 @@ export class Disk:
         while e < end and v[e] != 0:
             e += 32
         if e >= end:
-            throw error("MemoryError", "directory full")
+            throw error("OutOfMemory", "directory full")
         puts(v, e, short_name(name))
         v[e + 11] = attr
         put16(v, e + 14, 0)

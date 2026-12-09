@@ -74,7 +74,7 @@ export class Space:
         let got = hw.map_user(self.pml4, a, v + len - a, flags)     # the walk and the page allocation are C (a loaded system faults hundreds of thousands of pages)
         for x in got:
             if x == -1:
-                throw error("MemoryError", "kernel: out of physical pages")
+                throw error("OutOfMemory", "kernel: out of physical pages")
             if (x & 1) != 0:
                 self.tables.append(x & ~1)
             else:
