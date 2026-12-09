@@ -4,7 +4,7 @@ A module is found by its file name alone (`import fsclient`), whatever folder it
 
 | folder | what |
 |---|---|
-| (`../../drivers/`) | the device drivers are not here: they are stand-alone parts that need nothing but `uio` |
+| (`../drivers/`) | the device drivers are not here: they are stand-alone parts that need nothing but `uio` |
 | `server/` | processes that own a resource and answer messages: `fsd`, `gpud`, `guid`, `inputd`, `netd`, `linuxd` |
 | `lib/` | what a client links to use a server or the kernel: `fsclient`, `guiclient`, `netlink`, `psys`, `uinput`, `urtc` |
 | `app/` | programs a person runs: `filemgr`, `gdemo`, `lxrun` |

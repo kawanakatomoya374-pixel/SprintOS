@@ -5,7 +5,7 @@
 #
 # Protocol: the GUI server sends "sub<TAB>width<TAB>height" (answered "ok<TAB>x<TAB>y"); events then arrive as "in<TAB>" + lines of
 # "move<TAB>x<TAB>y" | "down<TAB>x<TAB>y<TAB>button<TAB>mods<TAB>clicks" | "up..." | "wheel..." | "key<TAB>name" | "text<TAB>s", separated by newlines.
-# The keyboard and mouse driver itself is drivers/ps2.sp (it needs only uio); this file owns the interrupts and the messages around it.
+# The keyboard and mouse driver itself is os/drivers/ps2.sp (it needs only uio); this file owns the interrupts and the messages around it.
 import io
 import ipc
 import psys

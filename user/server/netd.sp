@@ -12,7 +12,7 @@
 #   netd -> stack   "rx<TAB>length"        a received frame is in the segment; netd sends the next one only after the stack answers
 #   stack -> netd   "ack"                  the received frame has been taken (netd keeps up to 64 frames waiting meanwhile, drops the rest)
 #   stack -> netd   "tx<TAB>length"        send the frame in the transmit half; netd copies it into the ring and answers "ok"
-# The card itself is drivers/e1000.sp (it needs only uio and pci); this file is the message loop, the frame hand-over and the interrupt registration around it.
+# The card itself is os/drivers/e1000.sp (it needs only uio and pci); this file is the message loop, the frame hand-over and the interrupt registration around it.
 import io
 import ipc
 import psys

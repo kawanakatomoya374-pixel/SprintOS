@@ -8,7 +8,7 @@
 #   cursor_image<TAB>segment<TAB>hot_x<TAB>hot_y   a 24x24 canvas (0xFF00FF = transparent) shared by the client becomes the pointer image
 #   cursor_move<TAB>x<TAB>y          (no reply)
 #   quit
-# The driver itself is drivers/vgpu.sp (it needs only uio); this file is the message loop around it.
+# The driver itself is os/drivers/vgpu.sp (it needs only uio); this file is the message loop around it.
 import io
 import ipc
 import uio

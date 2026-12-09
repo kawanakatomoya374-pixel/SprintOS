@@ -1,4 +1,4 @@
-# audiod: the sound server. A user process that owns the AC'97 controller (drivers/ac97.sp: PCM out, 48000 Hz, 16 bit, stereo), works from its interrupt and
+# audiod: the sound server. A user process that owns the AC'97 controller (os/drivers/ac97.sp: PCM out, 48000 Hz, 16 bit, stereo), works from its interrupt and
 # takes PCM from clients through shared memory.
 #
 # Protocol (messages, fields separated by TAB):

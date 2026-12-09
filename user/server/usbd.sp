@@ -1,4 +1,4 @@
-# usbd: the USB server. A user process that owns the USB host controllers (drivers/xhci.sp, enumeration and class drivers in drivers/usb.sp): it finds the
+# usbd: the USB server. A user process that owns the USB host controllers (os/drivers/xhci.sp, enumeration and class drivers in os/drivers/usb.sp): it finds the
 # devices, polls the keyboards and mice and reads the disks.
 #
 # Protocol (messages, fields separated by TAB):
