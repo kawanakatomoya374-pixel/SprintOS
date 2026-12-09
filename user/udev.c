@@ -353,6 +353,31 @@ static SpStatus i_shm_put(SpVM *vm, int argc, const SpValue *argv, SpValue *ret)
     *ret = sp_nil();
     return SP_OK;
 }
+/* shm_blit8(va, off, idx, pal, w, h, scale): idx is w*h palette indices (typed.u8), pal is 256 entries of 4 bytes (typed.u8);
+   writes the picture scaled by an integer factor as 4-byte pixels at va+off */
+static SpStatus i_shm_blit8(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    unsigned char *ix = typed_u8_data(argv[2]);
+    unsigned char *pal = typed_u8_data(argv[3]);
+    int64_t w, h, sc;
+    if (!ix || !pal) return sp_throw(vm, "TypeError", "ipc.shm_blit8: expected typed.u8 arguments");
+    if (need_i(vm, argv[4], &w) != SP_OK || need_i(vm, argv[5], &h) != SP_OK || need_i(vm, argv[6], &sc) != SP_OK) return SP_E_RUNTIME;
+    if (w < 1 || h < 1 || sc < 1 || sc > 8 || (int64_t)typed_len(argv[2]) < w * h || typed_len(argv[3]) < 1024)
+        return sp_throw(vm, "ValueError", "ipc.shm_blit8: bad size");
+    uint8_t *p = shm_span(vm, argv[0], argv[1], w * h * sc * sc * 4, "shm_blit8");
+    if (!p) return SP_E_RUNTIME;
+    const uint32_t *pl = (const uint32_t *)pal;
+    for (int64_t y = 0; y < h; y++) {
+        uint32_t *row = (uint32_t *)(p + y * sc * w * sc * 4);
+        for (int64_t x = 0; x < w; x++) {
+            uint32_t v = pl[ix[y * w + x]];
+            for (int64_t k = 0; k < sc; k++) row[x * sc + k] = v;
+        }
+        for (int64_t k = 1; k < sc; k++) memcpy((uint8_t *)row + k * w * sc * 4, row, (size_t)(w * sc * 4));
+    }
+    *ret = sp_nil();
+    return SP_OK;
+}
 static SpStatus i_shm_write(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
     if (argv[2].type != SP_T_STRING) return sp_throw(vm, "TypeError", "ipc.shm_write: expected a string");
@@ -528,7 +553,7 @@ static const SpNativeDesc ipc_fns[] = {
     {"recv_from", 0, 2, 0, SP_NATIVE_ALLOCATES, i_recv_from}, {"irq_register", 2, 2, 0, 0, i_irq_register}, {"irq_ack", 1, 1, 0, 0, i_irq_ack}, {"register", 1, 1, 0, 0, i_register}, {"lookup", 1, 1, 0, 0, i_lookup},
     {"shm_create", 1, 1, 0, SP_NATIVE_ALLOCATES, i_shm_create}, {"shm_open", 1, 1, 0, SP_NATIVE_ALLOCATES, i_shm_open},
     {"shm_close", 1, 1, 0, 0, i_shm_close}, {"shm_read", 3, 3, 0, SP_NATIVE_ALLOCATES, i_shm_read},
-    {"shm_write", 3, 3, 0, 0, i_shm_write}, {"shm_bytes", 3, 3, 0, SP_NATIVE_ALLOCATES, i_shm_bytes}, {"shm_put", 3, 3, 0, 0, i_shm_put}, {"shm_get", 2, 2, 0, 0, i_shm_get}, {"shm_set", 3, 3, 0, 0, i_shm_set},
+    {"shm_write", 3, 3, 0, 0, i_shm_write}, {"shm_bytes", 3, 3, 0, SP_NATIVE_ALLOCATES, i_shm_bytes}, {"shm_put", 3, 3, 0, 0, i_shm_put}, {"shm_blit8", 7, 7, 0, 0, i_shm_blit8}, {"shm_get", 2, 2, 0, 0, i_shm_get}, {"shm_set", 3, 3, 0, 0, i_shm_set},
     {"send", 2, 2, 0, 0, i_send}, {"recv", 0, 1, 0, SP_NATIVE_ALLOCATES, i_recv},
 };
 
