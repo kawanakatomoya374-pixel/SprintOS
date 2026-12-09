@@ -93,17 +93,23 @@ def desktop():
         c("screendump " + os.path.join(OUT, "d0.ppm"), 1)
         data = open(os.path.join(OUT, "d0.ppm"), "rb").read()
         check(len(set(data[20::997])) > 20, "desktop frame is not blank")
-        for _ in range(12):
-            c("mouse_move -60 -45", 0.05)
-        c("mouse_move 45 30", 0.3)
-        for _ in range(2):
-            c("mouse_button 1", 0.08)
-            c("mouse_button 0", 0.08)
+        # the pointer has no acceleration: a long move to the top-left corner clamps at (0, 0), then relative moves reach any point
+        def goto(x, y):
+            for _ in range(16):
+                c("mouse_move -64 -48", 0.05)
+            c("mouse_move %d %d" % (x, y), 0.3)
+        def click(x, y):
+            goto(x, y)
+            c("mouse_move 1 0", 0.3)
+            c("mouse_button 1", 0.15)
+            c("mouse_button 0", 0.3)
+        DOCK_Y = 752
+        def dock(i):
+            return 288 + 28 * i
+        click(dock(0), DOCK_Y)                          # the dock's first icon: Terminal (one click: a second click on an active window's icon minimizes it)
         time.sleep(1.5)
-        check("[guid] open Terminal" in log(), "mouse double-click opens an app")
-        c("mouse_move 255 170", 0.3)
-        c("mouse_button 1", 0.1)
-        c("mouse_button 0", 0.3)
+        check("[guid] open Terminal" in log(), "a click on the dock opens an app")
+        click(300, 250)                                 # into the terminal window
         for k in ("u", "n", "a", "m", "e", "ret"):
             c("sendkey " + k)
         time.sleep(1.5)
@@ -115,18 +121,13 @@ def desktop():
         time.sleep(3)
         check("[guid] $ dcat /hello.txt => hello from the data disk" in log(), "the terminal reads a file from the disk through the file system server (IPC)")
         # a window of another process: the Demo icon starts the program gdemo, which opens a window through the GUI server (messages + shared memory)
-        c("mouse_move -255 245", 0.3)
-        for _ in range(2):
-            c("mouse_button 1", 0.08)
-            c("mouse_button 0", 0.08)
+        click(dock(11), DOCK_Y)
         for _ in range(50):
             if "[gdemo] window open" in log():
                 break
             time.sleep(0.2)
         check("[gdemo] window open" in log() and "of pid" in log(), "a client process opens a window through guid (IPC)")
-        c("mouse_move 167 -280", 0.3)
-        c("mouse_button 1", 0.1)
-        c("mouse_button 0", 0.3)
+        click(200, 200)
         for k in ("a", "b"):
             c("sendkey " + k, 0.3)
         time.sleep(1.5)
