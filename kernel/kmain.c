@@ -229,7 +229,10 @@ Range g_user_mem[64];
 int g_nuser_mem;
 
 static void carve_user_memory(void) {
-    uint64_t keep = g_mem_total / 4 < (320ull << 20) ? g_mem_total / 4 : (320ull << 20); /* bytes the C heap keeps */
+    /* bytes the C heap keeps: an eighth of the memory (at least 24 MiB, at most 320 MiB); the kernel's own heap stays a few MiB */
+    uint64_t keep = g_mem_total / 8;
+    if (keep < (24ull << 20)) keep = 24ull << 20;
+    if (keep > (320ull << 20)) keep = 320ull << 20;
     uint64_t have = 0;
     for (int i = 0; i < g_nfree; i++) have += g_free[i].len;
     uint64_t take = have > keep ? have - keep : 0;

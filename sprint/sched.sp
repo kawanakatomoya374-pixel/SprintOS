@@ -142,6 +142,7 @@ func spawn_here(pid, mod, parent):
         p.ports = PORTS[mod]
     procs[pid] = p
     order.append(pid)
+    log("spawn " .. mod .. " pid " .. to_string(pid) .. ": " .. to_string(kmem.free_count() // 256) .. " MiB free")
     return pid
 
 # start `mod` as a child of `parent` on the least loaded CPU; returns the new pid
@@ -912,7 +913,7 @@ export func trap(cpu, v):
         hb_ticks += 1
         if hb_ticks >= 1500:                      # a sign of life and where each CPU is (a silent hang shows up as the same rip again and again)
             hb_ticks = 0
-            log("hb cpu " .. to_string(cpu) .. " pid " .. to_string(p.pid) .. " (" .. p.name .. ") rip " .. to_string(hw.peek64(p.ctx + kproc.CTX_RIP)) .. " | idle " .. to_string(idle_us // 1000) .. " ms of " .. to_string((hw.ticks_us() - t_start) // 1000) .. " | heap " .. to_string(gc.stats()["heap_bytes"] // 1048576) .. " MiB | faults " .. to_string(pf_n) .. " (" .. to_string(pf_cow) .. " cow, " .. to_string(pf_lazy) .. " file) took " .. to_string(pf_us // 1000) .. " ms |" .. proc_states())
+            log("hb cpu " .. to_string(cpu) .. " pid " .. to_string(p.pid) .. " (" .. p.name .. ") rip " .. to_string(hw.peek64(p.ctx + kproc.CTX_RIP)) .. " | idle " .. to_string(idle_us // 1000) .. " ms of " .. to_string((hw.ticks_us() - t_start) // 1000) .. " | heap " .. to_string(gc.stats()["heap_bytes"] // 1048576) .. " MiB | free " .. to_string(kmem.free_count() // 256) .. " MiB | faults " .. to_string(pf_n) .. " (" .. to_string(pf_cow) .. " cow, " .. to_string(pf_lazy) .. " file) took " .. to_string(pf_us // 1000) .. " ms |" .. proc_states())
         k.stat_set(cpu, 1, preemptions)
     elif v == PF and timed_pf(p):
         pass
