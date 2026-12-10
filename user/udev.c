@@ -221,6 +221,13 @@ static SpStatus d_input(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     if (n < 0) n = 0;
     return sp_new_string(vm, buf, (size_t)n, ret);
 }
+static SpStatus d_lock_stat(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    int64_t a, b;
+    if (need_i(vm, argv[0], &a) != SP_OK || need_i(vm, argv[1], &b) != SP_OK) return SP_E_RUNTIME;
+    *ret = sp_int(sc3(1081, (long)a, (long)b, 0));
+    return SP_OK;
+}
 static SpStatus d_mem_info(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
     (void)argv;
@@ -274,7 +281,7 @@ static SpStatus d_reboot(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) 
 static const SpNativeDesc gdev_fns[] = {
     {"fb_map", 0, 0, 0, SP_NATIVE_ALLOCATES, d_fb_map}, {"fb_use", 4, 4, 0, 0, d_fb_use}, {"present", 1, 7, 0, 0, d_present}, {"present_scaled", 6, 6, 0, 0, d_present_scaled},
     {"cursor_image", 3, 3, 0, 0, d_cursor_image}, {"cursor_move", 2, 2, 0, 0, d_cursor_move},
-    {"input", 0, 0, 0, SP_NATIVE_ALLOCATES, d_input}, {"mem_info", 0, 0, 0, SP_NATIVE_ALLOCATES, d_mem_info},
+    {"input", 0, 0, 0, SP_NATIVE_ALLOCATES, d_input}, {"mem_info", 0, 0, 0, SP_NATIVE_ALLOCATES, d_mem_info}, {"lock_stat", 2, 2, 0, 0, d_lock_stat},
     {"rtc", 0, 0, 0, SP_NATIVE_ALLOCATES, d_rtc}, {"entropy", 0, 0, 0, SP_NATIVE_ALLOCATES, d_entropy}, {"poweroff", 0, 0, 0, 0, d_poweroff}, {"reboot", 0, 0, 0, 0, d_reboot},
 };
 

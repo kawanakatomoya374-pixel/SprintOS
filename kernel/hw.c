@@ -271,6 +271,12 @@ static SpStatus h_mem_info(SpVM *vm, int argc, const SpValue *argv, SpValue *ret
     (void)sp_array_push(vm, *ret, sp_int((int64_t)(g_mem_free_pages * 4096)));
     return SP_OK;
 }
+static SpStatus h_lock_stat(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    if (argv[0].type != SP_T_INT || argv[1].type != SP_T_INT) return sp_throw(vm, "TypeError", "hw.lock_stat: expected two ints");
+    *ret = sp_int((int64_t)shared_lock_stat(argv[0].as.i, argv[1].as.i));
+    return SP_OK;
+}
 static SpStatus h_serial(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
     if (argv[0].type != SP_T_STRING) return sp_throw(vm, "TypeError", "hw.serial: expected a string");
@@ -786,7 +792,7 @@ static const SpNativeDesc hw_fns[] = {
     {"fb_info", 0, 0, 0, SP_NATIVE_ALLOCATES, h_fb_info}, {"present", 1, 7, 0, 0, h_present}, {"cursor_image", 3, 3, 0, 0, h_cursor_image},
     {"cursor_move", 2, 2, 0, 0, h_cursor_move}, {"cursor_show", 1, 1, 0, 0, h_cursor_show},
     {"ticks_ms", 0, 0, 0, 0, h_ticks_ms}, {"ticks_us", 0, 0, 0, 0, h_ticks_us}, {"pause", 0, 0, 0, 0, h_pause},
-    {"mem_info", 0, 0, 0, SP_NATIVE_ALLOCATES, h_mem_info}, {"serial", 1, 1, 0, 0, h_serial},
+    {"mem_info", 0, 0, 0, SP_NATIVE_ALLOCATES, h_mem_info}, {"lock_stat", 2, 2, 0, 0, h_lock_stat}, {"serial", 1, 1, 0, 0, h_serial},
     {"log_read", 1, 1, 0, SP_NATIVE_ALLOCATES, h_log_read}, {"cmdline", 0, 0, 0, SP_NATIVE_ALLOCATES, h_cmdline},
     {"ctx_new", 0, 0, 0, 0, h_ctx_new}, {"ctx_free", 1, 1, 0, 0, h_ctx_free}, {"enter", 1, 1, 0, 0, h_enter},
     {"kernel_cr3", 0, 0, 0, 0, h_kernel_cr3}, {"iopb_set", 4, 4, 0, 0, h_iopb_set}, {"set_ioapic", 1, 1, 0, 0, h_set_ioapic}, {"ioapic_rd", 1, 1, 0, 0, h_ioapic_rd}, {"ioapic_wr", 2, 2, 0, 0, h_ioapic_wr}, {"irq_mask", 2, 2, 0, 0, h_irq_mask}, {"irq_take", 0, 0, 0, 0, h_irq_take}, {"cpu_id", 0, 0, 0, 0, h_cpu_id}, {"invlpg", 1, 1, 0, 0, h_invlpg},

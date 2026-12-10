@@ -36,6 +36,7 @@ void serial_write(const char *s, size_t n);
 void serial_puts(const char *s);
 void kernel_note_hex(const char *what, unsigned long v);
 int64_t hw_copy_user(uint64_t sp4, uint64_t sva, uint64_t dp4, uint64_t dva, int64_t n); /* hw.c: a copy between two address spaces, as far as every page is mapped */
+uint64_t shared_lock_stat(int64_t lock, int64_t which);                                          /* shared.c: how often a kernel lock was taken / how long waiters spun */
 uint64_t shared_pid_cr3(int64_t p);                                                      /* shared.c: the page-table root of a live process (0: none) */
 uint64_t uptime_ms(void);
 uint64_t uptime_us(void);

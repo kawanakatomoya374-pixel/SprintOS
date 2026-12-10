@@ -172,6 +172,8 @@ export func dispatch(p):
         if not p.gui:
             return EPERM
         hw.poweroff()
+    if nr == 1081:   # lock_stat(lock, which): how often a kernel lock was taken / how long the waiters spun (a measurement)
+        return hw.lock_stat(arg(p, 0), arg(p, 1))
     if nr == 1006:   # meminfo(out): [total, free] in bytes
         let m = hw.mem_info()
         p.space.write64(arg(p, 0), m[0])

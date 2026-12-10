@@ -124,7 +124,7 @@ $(OSB)/sprintos-hybrid-test.img: $(OSB)/kernel.elf $(HYBRID_SP) $(BUILD)/sprint
 	$(BUILD)/sprint run --allow-read=$(OSB) --allow-write=$(OSB) os/boot/hybridboot.sp $(OSB)/kernel32.elf $@ "init=init" $(OSB)/kernel.elf
 
 # (os-explorer-test is at the end)
-.PHONY: os-gpu3d-resize-test os-gpu-resize-test os-video-gpu-test os-mc-gui-test os-mc-gpu-test os-egl-test os-drm-test os-gpu3d-test os-media-test os-audio-test os-usb-test os-jvm-test os-guard-test os-explorer-test os-linux-test os os-check os-kernel os-user os-iso os-run os-test os-img os-img-run os-img-test os-uefi os-uefi-run os-uefi-test os-hybrid os-hybrid-run os-hybrid-uefi-run os-hybrid-test
+.PHONY: os-lockbench os-gpu3d-resize-test os-gpu-resize-test os-video-gpu-test os-mc-gui-test os-mc-gpu-test os-egl-test os-drm-test os-gpu3d-test os-media-test os-audio-test os-usb-test os-jvm-test os-guard-test os-explorer-test os-linux-test os os-check os-kernel os-user os-iso os-run os-test os-img os-img-run os-img-test os-uefi os-uefi-run os-uefi-test os-hybrid os-hybrid-run os-hybrid-uefi-run os-hybrid-test
 # `make os`: check the tools, then build the bootable ISO
 os: os-check os-iso
 	@echo "ISO ready: $(OSB)/sprintos.iso   (try: make os-run)"
@@ -226,6 +226,10 @@ os-jit-test: $(OSB)/kernel.elf $(BUILD)/sprint
 	python3 os/tests/jit_test.py $(OSB)
 
 # does the kernel's own work run in parallel? (system-call-heavy processes on 1, 2 and 4 CPUs)
+# how much the kernel's shared locks cost: counters of every lock while 4 workers allocate and free pages (a measurement, no pass / fail)
+os-lockbench: $(OSB)/kernel.elf $(BUILD)/sprint
+	python3 os/tests/lockbench.py $(OSB)
+
 os-smp-test: $(OSB)/kernel.elf $(BUILD)/sprint
 	python3 os/tests/smp_test.py $(OSB)
 

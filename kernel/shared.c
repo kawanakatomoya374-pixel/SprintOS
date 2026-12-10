@@ -11,7 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef volatile int Spin;
+/* a spin lock that counts how often it was taken and how long the waiters spun (the holder updates the counters, so they need no atomics) */
+typedef struct {
+    volatile int v;
+    uint64_t acq, spins;
+} Spin;
 /* a lock that stays taken for ~seconds means a deadlock: say which one (its address) and from where, once, then keep waiting */
 static void spin_stuck(Spin *l, void *ret) {
     char b[96];
@@ -31,13 +35,15 @@ static void spin_stuck(Spin *l, void *ret) {
 }
 static inline void spin_lock(Spin *l) {
     uint64_t spins = 0;
-    while (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE))
-        while (__atomic_load_n(l, __ATOMIC_RELAXED)) {
+    while (__atomic_exchange_n(&l->v, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&l->v, __ATOMIC_RELAXED)) {
             __builtin_ia32_pause();
             if (++spins == (1ull << 29)) spin_stuck(l, __builtin_return_address(0));
         }
+    l->acq++;
+    l->spins += spins;
 }
-static inline void spin_unlock(Spin *l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
+static inline void spin_unlock(Spin *l) { __atomic_store_n(&l->v, 0, __ATOMIC_RELEASE); }
 
 extern char _end_img[] __asm__("_end");
 extern char __image_start_img[] __asm__("__image_start");
@@ -190,6 +196,22 @@ typedef struct {
 static Mbox g_mbox[MAX_CPUS];
 static Spin g_icr_lock;
 static volatile uint32_t g_apic_of[MAX_CPUS];
+
+/* the lock statistics: lock 0 pages, 1 names, 2 segments, 3 IPI, 4 mailboxes (all CPUs); which 0 = times taken, 1 = pause loops spent waiting */
+uint64_t shared_lock_stat(int64_t lock, int64_t which) {
+    uint64_t a = 0, s = 0;
+    switch (lock) {
+    case 0: a = pg_lock.acq; s = pg_lock.spins; break;
+    case 1: a = names_lock.acq; s = names_lock.spins; break;
+    case 2: a = segs_lock.acq; s = segs_lock.spins; break;
+    case 3: a = g_icr_lock.acq; s = g_icr_lock.spins; break;
+    case 4:
+        for (int i = 0; i < MAX_CPUS; i++) { a += g_mbox[i].lock.acq; s += g_mbox[i].lock.spins; }
+        break;
+    default: break;
+    }
+    return which ? s : a;
+}
 
 void smp_note_apic(int cpu, uint32_t apic_id) { g_apic_of[cpu] = apic_id; }
 
