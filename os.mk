@@ -124,7 +124,7 @@ $(OSB)/sprintos-hybrid-test.img: $(OSB)/kernel.elf $(HYBRID_SP) $(BUILD)/sprint
 	$(BUILD)/sprint run --allow-read=$(OSB) --allow-write=$(OSB) os/boot/hybridboot.sp $(OSB)/kernel32.elf $@ "init=init" $(OSB)/kernel.elf
 
 # (os-explorer-test is at the end)
-.PHONY: os-gpu-resize-test os-video-gpu-test os-mc-gui-test os-mc-gpu-test os-egl-test os-drm-test os-gpu3d-test os-media-test os-audio-test os-usb-test os-jvm-test os-guard-test os-explorer-test os-linux-test os os-check os-kernel os-user os-iso os-run os-test os-img os-img-run os-img-test os-uefi os-uefi-run os-uefi-test os-hybrid os-hybrid-run os-hybrid-uefi-run os-hybrid-test
+.PHONY: os-gpu3d-resize-test os-gpu-resize-test os-video-gpu-test os-mc-gui-test os-mc-gpu-test os-egl-test os-drm-test os-gpu3d-test os-media-test os-audio-test os-usb-test os-jvm-test os-guard-test os-explorer-test os-linux-test os os-check os-kernel os-user os-iso os-run os-test os-img os-img-run os-img-test os-uefi os-uefi-run os-uefi-test os-hybrid os-hybrid-run os-hybrid-uefi-run os-hybrid-test
 # `make os`: check the tools, then build the bootable ISO
 os: os-check os-iso
 	@echo "ISO ready: $(OSB)/sprintos.iso   (try: make os-run)"
@@ -199,6 +199,10 @@ os-gpu-test: $(OSB)/sprintos-gputest.img $(OSB)/sprintos.img $(BUILD)/sprint
 # the desktop follows the host display's size (QEMU VNC: SetDesktopSize -> virtio-gpu display event -> gpud makes the screen again -> guid)
 os-gpu-resize-test: $(OSB)/sprintos.img $(BUILD)/sprint
 	python3 os/tests/gpu_resize_test.py $(OSB)/sprintos.img
+
+# the same on the VirGL path (QEMU gtk window on Xvfb, resized with xdotool)
+os-gpu3d-resize-test: $(OSB)/sprintos.img $(BUILD)/sprint
+	python3 os/tests/gpu3d_resize_test.py $(OSB)/sprintos.img
 
 # the desktop's menus and settings (right click, Start menu, Settings kept as JSON on the disk)
 os-gui-test: $(OSB)/sprintos.img $(BUILD)/sprint
