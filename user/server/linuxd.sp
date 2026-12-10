@@ -1252,6 +1252,13 @@ func sys_faccessat(g, a):
         return -errno_of(e.kind)
 
 func sys_getdents64(g, a):
+    return getdents_common(g, a, false)
+
+# the old struct linux_dirent: {u64 d_ino; u64 d_off; u16 d_reclen; char d_name[]; ... ; char d_type in the record's last byte}
+func sys_getdents(g, a):
+    return getdents_common(g, a, true)
+
+func getdents_common(g, a, old):
     let f = g.fds[a[0]]
     if f == nil or f.kind != "dir":
         return -EBADF
@@ -1270,7 +1277,7 @@ func sys_getdents64(g, a):
     while f.pos < len(f.names):
         let e = f.names[f.pos]
         let nm = sslcore.from_str(e.name)
-        let reclen = (19 + len(nm) + 1 + 7) & ~7
+        let reclen = ((18 + len(nm) + 2 + 7) & ~7) if old else ((19 + len(nm) + 1 + 7) & ~7)
         if used + reclen > a[2]:
             break
         let rec = []
@@ -1279,9 +1286,15 @@ func sys_getdents64(g, a):
         put64(rec, 0, 2000 + f.pos)
         put64(rec, 8, f.pos + 1)
         put16(rec, 16, reclen)
-        rec[18] = 4 if e.kind == "dir" else 8
-        for i in range(len(nm)):
-            rec[19 + i] = nm[i]
+        let ty = 4 if e.kind == "dir" else 8
+        if old:
+            rec[reclen - 1] = ty
+            for i in range(len(nm)):
+                rec[18 + i] = nm[i]
+        else:
+            rec[18] = ty
+            for i in range(len(nm)):
+                rec[19 + i] = nm[i]
         out.append(rec)
         used += reclen
         f.pos += 1
@@ -1831,6 +1844,8 @@ func sys_mmap(g, a):
             lazy_remove(g, addr, addr + n)
             vm_add(g, addr, addr + n, prot & 7, "/dev/dri/renderD128")
             return addr
+        if f != nil and f.kind == "uring":
+            return uring_map(g, f, addr, n, off, prot)
         if f == nil or f.kind != "file":
             return -EBADF
     if f != nil and f.kind == "file" and (flags & 0x03) == 1 and ((prot & 2) != 0 or sharedfiles[f.path] != nil) and (off & 4095) == 0:
@@ -4447,6 +4462,8 @@ func watch_of(f):
         return net_obj if (f.conn != nil or f.usock != nil or f.tl != nil) else f
     if k == "eventfd" or k == "epoll" or k == "inotify":
         return f
+    if k == "mq":
+        return f.q
     if k == "file" or k == "null" or k == "zero" or k == "random" or k == "dir" or k == "mem" or k == "console" or k == "stdin":
         return false
     return nil
@@ -4601,6 +4618,10 @@ func fd_ready(f):
         return (POLLIN if f.count > 0 else 0) | POLLOUT
     if k == "inotify":
         return (POLLIN if len(f.q) > 0 else 0)
+    if k == "mq":
+        return (POLLIN if len(f.q.msgs) > 0 else 0) | (POLLOUT if len(f.q.msgs) < f.q.maxmsg else 0)
+    if k == "uring":
+        return 0
     if k == "pidfd":                         # readable once the process has ended
         return 0 if guests[f.pid] != nil else (POLLIN | POLLHUP)
     if k == "timerfd":
@@ -7036,6 +7057,311 @@ func sys_io_pgetevents(g, a):
 func sys_io_cancel(g, a):
     return -EINVAL
 
+
+# ================= POSIX message queues (mq_*): a queue is a named object, the descriptor refers to it and can be polled =================
+let mq_names = {}         # "/name" -> {msgs: [[prio, bytes]], maxmsg, msgsize, ev}
+
+# the abs-time (CLOCK_REALTIME) timeout of mq_timed*: milliseconds from now, -1 = for ever, nil = a bad pointer
+func abs_ms(g, addr):
+    if addr == 0:
+        return -1
+    let ts = rd(g, addr, 16)
+    if ts == nil:
+        return nil
+    let at = u64(ts, 0) * 1000 + u64(ts, 8) // 1000000
+    let d = at - now_us() // 1000
+    return d if d > 0 else 0
+
+# mq_open(name, oflag, mode, struct mq_attr *)
+func sys_mq_open(g, a):
+    let name = cstr(g, a[0])
+    if name == nil:
+        return -EFAULT
+    if not name.starts_with("/") or len(name) < 2:
+        return -EINVAL
+    let oflag = a[1]
+    let q = mq_names[name]
+    if q != nil:
+        if (oflag & 0o100) != 0 and (oflag & 0o200) != 0:
+            return -EEXIST
+    else:
+        if (oflag & 0o100) == 0:
+            return -ENOENT
+        let maxmsg = 10
+        let msgsize = 8192
+        if a[3] != 0:
+            let at = rd(g, a[3], 64)
+            if at == nil:
+                return -EFAULT
+            maxmsg = u64(at, 8)
+            msgsize = u64(at, 16)
+            if maxmsg <= 0 or msgsize <= 0 or maxmsg > 65536 or msgsize > 16777216:
+                return -EINVAL
+        q = {msgs: [], maxmsg: maxmsg, msgsize: msgsize, ev: 0}
+        mq_names[name] = q
+    return g.alloc_fd({kind: "mq", q: q, nonblock: (oflag & 0o4000) != 0, name: name})
+
+func sys_mq_unlink(g, a):
+    let name = cstr(g, a[0])
+    if name == nil:
+        return -EFAULT
+    if mq_names[name] == nil:
+        return -ENOENT
+    mq_names[name] = nil
+    return 0
+
+func mq_of(g, fd):
+    let f = g.fds[i32(fd)]
+    if f == nil or f.kind != "mq":
+        return nil
+    return f
+
+# mq_timedsend(mqd, msg, len, prio, abs_timeout)
+func sys_mq_timedsend(g, a):
+    let f = mq_of(g, a[0])
+    if f == nil:
+        return -EBADF
+    let q = f.q
+    if a[2] > q.msgsize:
+        return -90                               # EMSGSIZE
+    if a[3] >= 32768:
+        return -EINVAL
+    let b = rd(g, a[1], a[2])
+    if b == nil:
+        return -EFAULT
+    let t = abs_ms(g, a[4])
+    if t == nil:
+        return -EFAULT
+    func check():
+        if len(q.msgs) >= q.maxmsg:
+            return nil
+        let i = len(q.msgs)                      # after the last message of the same or a higher priority
+        while i > 0 and q.msgs[i - 1][0] < a[3]:
+            i -= 1
+        let out = []
+        for k in range(i):
+            out.append(q.msgs[k])
+        out.append([a[3], b])
+        for k in range(i, len(q.msgs)):
+            out.append(q.msgs[k])
+        q.msgs = out
+        touch(q)
+        return 0
+    if f.nonblock:
+        let r = check()
+        return -11 if r == nil else r
+    return block(check, t, -110, () => [q])      # ETIMEDOUT
+
+# mq_timedreceive(mqd, buf, len, unsigned *prio, abs_timeout): the oldest message of the highest priority
+func sys_mq_timedreceive(g, a):
+    let f = mq_of(g, a[0])
+    if f == nil:
+        return -EBADF
+    let q = f.q
+    if a[2] < q.msgsize:
+        return -90
+    let t = abs_ms(g, a[4])
+    if t == nil:
+        return -EFAULT
+    func check():
+        if len(q.msgs) == 0:
+            return nil
+        let m = q.msgs[0]
+        let r = wr(g, a[1], sslcore.concat([m[1]]))
+        if r < 0:
+            return r
+        if a[3] != 0:
+            let pb = [0, 0, 0, 0]
+            put32(pb, 0, m[0])
+            wr(g, a[3], sslcore.concat([pb]))
+        q.msgs = q.msgs.slice(1, len(q.msgs))
+        touch(q)
+        return len(m[1])
+    if f.nonblock:
+        let r = check()
+        return -11 if r == nil else r
+    return block(check, t, -110, () => [q])
+
+# mq_getsetattr(mqd, const struct mq_attr *new, struct mq_attr *old): the flags (O_NONBLOCK) can change, the sizes cannot
+func sys_mq_getsetattr(g, a):
+    let f = mq_of(g, a[0])
+    if f == nil:
+        return -EBADF
+    if a[2] != 0:
+        let b = []
+        for i in range(64):
+            b.append(0)
+        put64(b, 0, 0o4000 if f.nonblock else 0)
+        put64(b, 8, f.q.maxmsg)
+        put64(b, 16, f.q.msgsize)
+        put64(b, 24, len(f.q.msgs))
+        let r = wr(g, a[2], sslcore.concat([b]))
+        if r < 0:
+            return r
+    if a[1] != 0:
+        let nb = rd(g, a[1], 8)
+        if nb == nil:
+            return -EFAULT
+        f.nonblock = (u64(nb, 0) & 0o4000) != 0
+    return 0
+
+# ================= io_uring (a small one): the rings live in the program's memory, every request runs when io_uring_enter submits it =================
+# One mapping holds both rings (IORING_FEAT_SINGLE_MMAP): the SQ ring at 0 {head 0, tail 4, mask 8, entries 12, flags 16, dropped 20, array 64},
+# the CQ ring after it {head 0, tail 4, mask 8, entries 12, overflow 16, flags 20, cqes 64}. The SQEs are a second mapping (offset 0x10000000).
+func sys_io_uring_setup(g, a):
+    let n = a[0]
+    if n <= 0 or n > 4096:
+        return -EINVAL
+    let e = 1
+    while e < n:
+        e = e * 2
+    let ce = e * 2
+    let cqo = (64 + 4 * e + 63) & ~63
+    let total = cqo + 64 + 16 * ce
+    let r = {kind: "uring", entries: e, cqentries: ce, cqo: cqo, bytes: total, ring: 0, sqes: 0, ev: 0}
+    let b = []
+    for i in range(120):
+        b.append(0)
+    put32(b, 0, e)
+    put32(b, 4, ce)
+    put32(b, 20, 1 | 2)                           # IORING_FEAT_SINGLE_MMAP | IORING_FEAT_NODROP
+    put32(b, 40, 0)                               # sq_off: head, tail, ring_mask, ring_entries, flags, dropped, array
+    put32(b, 44, 4)
+    put32(b, 48, 8)
+    put32(b, 52, 12)
+    put32(b, 56, 16)
+    put32(b, 60, 20)
+    put32(b, 64, 64)
+    put32(b, 80, cqo)                             # cq_off: head, tail, ring_mask, ring_entries, overflow, cqes, flags
+    put32(b, 84, cqo + 4)
+    put32(b, 88, cqo + 8)
+    put32(b, 92, cqo + 12)
+    put32(b, 96, cqo + 16)
+    put32(b, 100, cqo + 64)
+    put32(b, 104, cqo + 20)
+    let w = wr(g, a[1], sslcore.concat([b]))
+    if w < 0:
+        return w
+    return g.alloc_fd(r)
+
+func uring_map(g, f, addr, n, off, prot):
+    let sqes = off == 0x10000000
+    if not sqes and off != 0 and off != 0x8000000:
+        return -EINVAL
+    let need = f.entries * 64 if sqes else f.bytes
+    if n < need:
+        return -EINVAL
+    if sqes and f.sqes != 0:
+        return -EINVAL
+    if not sqes and f.ring != 0:
+        return -EINVAL
+    if lx.map(g.pid, addr, n, 3) != 0:
+        return -ENOMEM
+    lazy_remove(g, addr, addr + n)
+    vm_add(g, addr, addr + n, prot & 7, "[io_uring]")
+    if sqes:
+        f.sqes = addr
+    else:
+        f.ring = addr
+        let h = []
+        for i in range(16):
+            h.append(0)
+        put32(h, 8, f.entries - 1)
+        put32(h, 12, f.entries)
+        wr(g, addr, sslcore.concat([h]))
+        let c = []
+        for i in range(16):
+            c.append(0)
+        put32(c, 8, f.cqentries - 1)
+        put32(c, 12, f.cqentries)
+        wr(g, addr + f.cqo, sslcore.concat([c]))
+    return addr
+
+func uring_op(g, sqe):
+    let op = sqe[0]
+    let fd = i32(u32(sqe, 4))
+    let off = u64(sqe, 8)
+    let addr = u64(sqe, 16)
+    let len_ = u32(sqe, 24)
+    let fl = u32(sqe, 28)
+    if op == 0:
+        return 0
+    if op == 1 or op == 2:                        # READV, WRITEV
+        if off == -1:
+            return sys_readv(g, [fd, addr, len_, 0, 0, 0]) if op == 1 else sys_writev(g, [fd, addr, len_, 0, 0, 0])
+        return sys_preadv(g, [fd, addr, len_, off, 0, 0]) if op == 1 else sys_pwritev(g, [fd, addr, len_, off, 0, 0])
+    if op == 22:                                  # READ
+        return sys_read(g, [fd, addr, len_, 0, 0, 0]) if off == -1 else sys_pread(g, [fd, addr, len_, off, 0, 0])
+    if op == 23:                                  # WRITE
+        return sys_write(g, [fd, addr, len_, 0, 0, 0]) if off == -1 else sys_pwrite(g, [fd, addr, len_, off, 0, 0])
+    if op == 3:                                   # FSYNC
+        return 0 if g.fds[fd] != nil else -EBADF
+    if op == 18:                                  # OPENAT (len = mode, open_flags at 28)
+        return sys_openat(g, [fd, addr, fl, len_, 0, 0])
+    if op == 19:                                  # CLOSE
+        return sys_close(g, [fd, 0, 0, 0, 0, 0])
+    if op == 26:                                  # SEND
+        return sys_sendto(g, [fd, addr, len_, fl, 0, 0])
+    if op == 27:                                  # RECV
+        return sys_recvfrom(g, [fd, addr, len_, fl, 0, 0])
+    if op == 13:                                  # ACCEPT (addr = sockaddr *, off = the length pointer)
+        return sys_accept(g, [fd, addr, off, fl, 0, 0])
+    if op == 16:                                  # CONNECT (off = the address length)
+        return sys_connect(g, [fd, addr, off, 0, 0, 0])
+    return -EINVAL
+
+func sys_io_uring_enter(g, a):
+    let f = g.fds[i32(a[0])]
+    if f == nil or f.kind != "uring":
+        return -EBADF
+    if f.ring == 0 or f.sqes == 0:
+        return -EINVAL
+    let hd = rd(g, f.ring, 8)
+    if hd == nil:
+        return -EFAULT
+    let head = u32(hd, 0)
+    let tail = u32(hd, 4)
+    let todo = imin(a[1], (tail - head) & 0xFFFFFFFF)
+    let done = 0
+    let mask = f.entries - 1
+    for i in range(todo):
+        let ix = rd(g, f.ring + 64 + (((head + i) & mask) * 4), 4)
+        if ix == nil:
+            break
+        let idx = u32(ix, 0)
+        if idx >= f.entries:
+            done += 1                             # a bad index is dropped
+            continue
+        let sqe = rd(g, f.sqes + idx * 64, 64)
+        if sqe == nil:
+            break
+        let cq = rd(g, f.ring + f.cqo, 8)
+        if cq == nil:
+            break
+        let ch = u32(cq, 0)
+        let ct = u32(cq, 4)
+        if ((ct - ch) & 0xFFFFFFFF) >= f.cqentries:
+            break                                 # the completion ring is full: the rest stays queued
+        let res = uring_op(g, sqe)
+        let e = []
+        for k in range(16):
+            e.append(0)
+        put64(e, 0, u64(sqe, 32))
+        put32(e, 8, res)
+        wr(g, f.ring + f.cqo + 64 + ((ct & (f.cqentries - 1)) * 16), sslcore.concat([e]))
+        let nt = [0, 0, 0, 0]
+        put32(nt, 0, (ct + 1) & 0xFFFFFFFF)
+        wr(g, f.ring + f.cqo + 4, sslcore.concat([nt]))
+        done += 1
+    if done > 0:
+        let nh = [0, 0, 0, 0]
+        put32(nh, 0, (head + done) & 0xFFFFFFFF)
+        wr(g, f.ring, sslcore.concat([nh]))
+    return done if (done > 0 or todo == 0) else -11
+
+func sys_io_uring_register(g, a):
+    return -EINVAL
+
 func sys_sched_prio(g, a):
     return 99 if a[0] == 1 or a[0] == 2 else 0
 func sys_sched_prio_min(g, a):
@@ -7314,6 +7640,15 @@ func setup():
     table[209] = sys_io_submit
     table[210] = sys_io_cancel
     table[333] = sys_io_pgetevents
+    table[78] = sys_getdents
+    table[240] = sys_mq_open
+    table[241] = sys_mq_unlink
+    table[242] = sys_mq_timedsend
+    table[243] = sys_mq_timedreceive
+    table[245] = sys_mq_getsetattr
+    table[425] = sys_io_uring_setup
+    table[426] = sys_io_uring_enter
+    table[427] = sys_io_uring_register
     table[434] = sys_pidfd_open
     table[424] = sys_pidfd_send_signal
     table[437] = sys_openat2
