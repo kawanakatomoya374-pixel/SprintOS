@@ -4524,6 +4524,8 @@ func fd_ready(f):
         return rs
     if k == "eventfd":
         return (POLLIN if f.count > 0 else 0) | POLLOUT
+    if k == "pidfd":                         # readable once the process has ended
+        return 0 if guests[f.pid] != nil else (POLLIN | POLLHUP)
     if k == "timerfd":
         timerfd_update(f)
         return POLLIN if f.count > 0 else 0
@@ -4740,6 +4742,65 @@ func epoll_ready(ep, maxn):
             if len(out) >= maxn:
                 break
     return out
+
+# pidfd_open: a descriptor for a process; poll says when it has ended, pidfd_send_signal signals it
+func sys_pidfd_open(g, a):
+    let pid = i32(a[0])
+    if pid <= 0 or a[1] != 0:
+        return -EINVAL
+    if guests[pid] == nil:
+        return -3
+    return g.alloc_fd({kind: "pidfd", pid: pid})
+
+func sys_pidfd_send_signal(g, a):
+    let f = g.fds[i32(a[0])]
+    if f == nil or f.kind != "pidfd":
+        return -EBADF
+    let t = guests[f.pid]
+    if t == nil:
+        return -3
+    if a[1] == 0:
+        return 0
+    return post_signal(t, 0, a[1], nil)
+
+# openat2: struct open_how {flags, mode, resolve} (the resolve restrictions are not enforced)
+func sys_openat2(g, a):
+    if a[3] < 24:
+        return -EINVAL
+    let h = rd(g, a[2], 24)
+    if h == nil:
+        return -EFAULT
+    return sys_openat(g, [a[0], a[1], u64(h, 0), u64(h, 8), 0, 0])
+
+# epoll_pwait2: the timeout is a struct timespec (nil waits for ever)
+func sys_epoll_pwait2(g, a):
+    let t = ts_ms(g, a[3])
+    if t == nil:
+        return -EFAULT
+    return sys_epoll_wait(g, [a[0], a[1], a[2], t & 0xFFFFFFFF, 0, 0])
+
+# mknod / mknodat: regular files only; devices, FIFOs and sockets cannot be made on SprintFS
+func do_mknod(g, dfd, pathaddr, mode):
+    let path = cstr(g, pathaddr)
+    if path == nil:
+        return -EFAULT
+    let kind = mode & 0o170000
+    if kind != 0 and kind != 0o100000:
+        return -1
+    let p = at_path(g, dfd, path)
+    if p == nil:
+        return -EBADF
+    let fd = open_cx(g, p, 0o301, mode & 0o7777)     # O_WRONLY | O_CREAT | O_EXCL
+    if fd < 0:
+        return fd
+    return sys_close(g, [fd, 0, 0, 0, 0, 0])
+
+func sys_mknod(g, a):
+    return do_mknod(g, AT_FDCWD, a[0], a[1])
+
+func sys_mknodat(g, a):
+    return do_mknod(g, i32(a[0]), a[1], a[2])
+
 
 func sys_epoll_wait(g, a):
     let ep = g.fds[a[0]]
@@ -6447,6 +6508,17 @@ func setup():
     table[277] = sys_noop_ok
     table[280] = sys_utimensat
     table[281] = sys_epoll_wait
+    table[434] = sys_pidfd_open
+    table[424] = sys_pidfd_send_signal
+    table[437] = sys_openat2
+    table[441] = sys_epoll_pwait2
+    table[133] = sys_mknod
+    table[259] = sys_mknodat
+    table[164] = sys_eperm             # settimeofday, clock_settime: the clock is the host's
+    table[227] = sys_eperm
+    table[170] = sys_noop_ok           # sethostname
+    table[171] = sys_noop_ok           # setdomainname
+    table[274] = sys_zero              # get_robust_list
     table[284] = sys_eventfd
     table[285] = sys_fallocate
     table[247] = sys_waitid
