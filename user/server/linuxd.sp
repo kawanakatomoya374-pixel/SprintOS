@@ -99,6 +99,13 @@ let prof_wrn = 0
 let prof_rd = 0
 let shm_segs = {}         # System V segments, see sys_shmget
 let shm_next = 1
+let sem_sets = {}         # System V semaphore sets: id -> {key, vals, removed, ev}
+let sem_next = 1
+let sem_undo = {}         # pid -> {set id -> {sem number -> adjustment}} (SEM_UNDO, applied when the process ends)
+let msg_qs = {}           # System V message queues: id -> {key, msgs, bytes, qbytes, removed, ev}
+let msg_next = 1
+let aio_ctxs = {}         # Linux AIO contexts: id -> {done: [events], ev}
+let aio_next = 1
 let shm_attached = {}     # pid -> {address -> [shmid, pages]}
 let net = nil              # {link, st} once the stack is up
 let waiters = []     # [thread, check function, deadline (0 = none), result on timeout]
@@ -2097,6 +2104,7 @@ func ended(g, status):
         log("pid " .. to_string(g.pid) .. " ended at " .. to_string(psys.ms()) .. " after " .. to_string(g.calls) .. " calls")
     guests[g.pid] = nil
     shm_exit(g.pid)
+    sem_exit(g.pid)
     for t in keys(g.tids):
         if t != g.pid:
             lx.kill(t, 0)
@@ -6593,6 +6601,441 @@ func sys_tee(g, a):
     pipe_wake(po)
     return got
 
+
+# ================= System V semaphores, message queues and Linux AIO =================
+func ipc_find(tab, key, flag):
+    if key == 0:
+        return nil
+    for id in keys(tab):
+        let e = tab[id]
+        if e != nil and e.key == key and not e.removed:
+            return id
+    return nil
+
+# semget(key, nsems, flag)
+func sys_semget(g, a):
+    let key = i32(a[0])
+    let n = a[1]
+    let flag = a[2]
+    let id = ipc_find(sem_sets, key, flag)
+    if id != nil:
+        if (flag & 0x400) != 0 and (flag & 0x200) != 0:
+            return -17
+        if n > len(sem_sets[id].vals):
+            return -EINVAL
+        return id
+    if key != 0 and (flag & 0x200) == 0:
+        return -2
+    if n <= 0 or n > 32000:
+        return -EINVAL
+    let vals = []
+    for i in range(n):
+        vals.append(0)
+    id = sem_next
+    sem_next += 1
+    sem_sets[id] = {key: key, vals: vals, removed: false, ev: 0, otime: 0, ctime: now_us() // 1000000}
+    return id
+
+# the operations of one semop call, all or nothing: nil = would block, an int = an error
+func sem_try(s, ops, undo):
+    let v = []
+    for x in s.vals:
+        v.append(x)
+    for o in ops:
+        let i = o[0]
+        if i >= len(v):
+            return -27                           # EFBIG
+        if o[1] > 0:
+            v[i] += o[1]
+            if v[i] > 32767:
+                return -34                       # ERANGE
+        elif o[1] < 0:
+            if v[i] < -o[1]:
+                return nil
+            v[i] += o[1]
+        elif v[i] != 0:
+            return nil
+    s.vals = v
+    s.otime = now_us() // 1000000
+    touch(s)
+    return 0
+
+func sem_do(g, a, timeout_ms):
+    let s = sem_sets[a[0]]
+    if s == nil or s.removed:
+        return -EINVAL
+    let n = a[2]
+    if n <= 0 or n > 500:
+        return -7 if n > 500 else -EINVAL
+    let raw = rd(g, a[1], n * 6)
+    if raw == nil:
+        return -EFAULT
+    let ops = []
+    let nowait = false
+    let undo = false
+    for i in range(n):
+        let num = raw[i * 6] | (raw[i * 6 + 1] << 8)
+        let op = raw[i * 6 + 2] | (raw[i * 6 + 3] << 8)
+        if op >= 32768:
+            op -= 65536
+        let fl = raw[i * 6 + 4] | (raw[i * 6 + 5] << 8)
+        if (fl & 0x800) != 0:
+            nowait = true
+        if (fl & 0x1000) != 0:
+            undo = true
+        ops.append([num, op])
+    func check():
+        if s.removed:
+            return -43                           # EIDRM
+        let r = sem_try(s, ops, undo)
+        if r == 0 and undo:
+            let t = sem_undo[g.pid]
+            if t == nil:
+                t = {}
+                sem_undo[g.pid] = t
+            let u = t[a[0]]
+            if u == nil:
+                u = {}
+                t[a[0]] = u
+            for o in ops:
+                u[o[0]] = (u[o[0]] ?? 0) - o[1]
+        return r
+    if nowait:
+        let r = check()
+        return -11 if r == nil else r
+    return block(check, timeout_ms, -11, () => [s])
+
+func sys_semop(g, a):
+    return sem_do(g, a, -1)
+
+func sys_semtimedop(g, a):
+    let t = ts_ms(g, a[3])
+    if t == nil:
+        return -EFAULT
+    return sem_do(g, a, t)
+
+func sys_semctl(g, a):
+    let s = sem_sets[a[0]]
+    if s == nil:
+        return -EINVAL
+    let cmd = a[2] & 0xFF
+    if cmd == 0:                                 # IPC_RMID: the waiters get EIDRM
+        s.removed = true
+        touch(s)
+        sem_sets[a[0]] = nil
+        return 0
+    if cmd == 2 or cmd == 18:                    # IPC_STAT, SEM_STAT
+        let b = []
+        for i in range(88):
+            b.append(0)
+        put32(b, 0, s.key)
+        put32(b, 20, 0o666)
+        put64(b, 48, s.otime)
+        put64(b, 56, s.ctime)
+        put64(b, 64, len(s.vals))
+        return wr(g, a[3], sslcore.concat([b])) if a[3] != 0 else -EFAULT
+    if cmd == 1:                                 # IPC_SET
+        return 0
+    if cmd == 12:                                # GETVAL
+        return s.vals[a[1]] if a[1] < len(s.vals) else -EINVAL
+    if cmd == 16:                                # SETVAL
+        if a[1] >= len(s.vals):
+            return -EINVAL
+        let v = i32(a[3])
+        if v < 0 or v > 32767:
+            return -34
+        s.vals[a[1]] = v
+        s.ctime = now_us() // 1000000
+        touch(s)
+        return 0
+    if cmd == 13:                                # GETALL
+        let b = []
+        for v in s.vals:
+            b.append(v & 255)
+            b.append((v >> 8) & 255)
+        return wr(g, a[3], sslcore.concat([b]))
+    if cmd == 17:                                # SETALL
+        let raw = rd(g, a[3], 2 * len(s.vals))
+        if raw == nil:
+            return -EFAULT
+        for i in range(len(s.vals)):
+            s.vals[i] = raw[2 * i] | (raw[2 * i + 1] << 8)
+        s.ctime = now_us() // 1000000
+        touch(s)
+        return 0
+    if cmd == 11:                                # GETPID
+        return 0
+    if cmd == 14 or cmd == 15:                   # GETNCNT, GETZCNT
+        return 0
+    if cmd == 19:                                # SEM_INFO
+        return len(sem_sets)
+    return -EINVAL
+
+# a process that ends gives back what its SEM_UNDO operations took
+func sem_exit(pid):
+    let t = sem_undo[pid]
+    if t == nil:
+        return nil
+    sem_undo[pid] = nil
+    for id in keys(t):
+        let s = sem_sets[id]
+        if s == nil:
+            continue
+        let u = t[id]
+        for i in keys(u):
+            if i < len(s.vals):
+                let v = s.vals[i] + u[i]
+                s.vals[i] = 0 if v < 0 else (32767 if v > 32767 else v)
+        touch(s)
+
+# ---- message queues ----
+func sys_msgget(g, a):
+    let key = i32(a[0])
+    let flag = a[1]
+    let id = ipc_find(msg_qs, key, flag)
+    if id != nil:
+        if (flag & 0x400) != 0 and (flag & 0x200) != 0:
+            return -17
+        return id
+    if key != 0 and (flag & 0x200) == 0:
+        return -2
+    id = msg_next
+    msg_next += 1
+    msg_qs[id] = {key: key, msgs: [], bytes: 0, qbytes: 16384, removed: false, ev: 0, stime: 0, rtime: 0, ctime: now_us() // 1000000, lspid: 0, lrpid: 0}
+    return id
+
+# msgsnd(id, struct msgbuf *{long mtype; char mtext[]}, size, flag)
+func sys_msgsnd(g, a):
+    let q = msg_qs[a[0]]
+    if q == nil or q.removed:
+        return -EINVAL
+    let size = a[2]
+    if size < 0 or size > q.qbytes:
+        return -EINVAL
+    let raw = rd(g, a[1], 8 + size)
+    if raw == nil:
+        return -EFAULT
+    let mtype = u64(raw, 0)
+    if mtype < 1:
+        return -EINVAL
+    let text = raw.slice(8, 8 + size)
+    func check():
+        if q.removed:
+            return -43
+        if q.bytes + size > q.qbytes:
+            return nil
+        q.msgs.append([mtype, text])
+        q.bytes += size
+        q.stime = now_us() // 1000000
+        q.lspid = g.pid
+        touch(q)
+        return 0
+    if (a[3] & 0x800) != 0:
+        let r = check()
+        return -11 if r == nil else r
+    return block(check, -1, -11, () => [q])
+
+# msgrcv(id, msgbuf *, size, type, flag): type 0 = the oldest, > 0 = the oldest of that type (MSG_EXCEPT: of another), < 0 = the lowest type <= -type
+func sys_msgrcv(g, a):
+    let q = msg_qs[a[0]]
+    if q == nil or q.removed:
+        return -EINVAL
+    let size = a[2]
+    let want = a[3]
+    let flag = a[4]
+    func pick():
+        let best = -1
+        for i in range(len(q.msgs)):
+            let t = q.msgs[i][0]
+            if want == 0:
+                best = i
+                break
+            elif want > 0:
+                if ((flag & 0x2000) != 0 and t != want) or ((flag & 0x2000) == 0 and t == want):
+                    best = i
+                    break
+            elif t <= -want and (best < 0 or t < q.msgs[best][0]):
+                best = i
+        return best
+    func check():
+        if q.removed:
+            return -43
+        let i = pick()
+        if i < 0:
+            return nil
+        let m = q.msgs[i]
+        if len(m[1]) > size and (flag & 0x1000) == 0:
+            return -7                            # E2BIG
+        let n = imin(len(m[1]), size)
+        let b = []
+        for k in range(8):
+            b.append(0)
+        put64(b, 0, m[0])
+        let out = sslcore.concat([b, m[1].slice(0, n)])
+        let r = wr(g, a[1], out)
+        if r < 0:
+            return r
+        let rest = []
+        for k in range(len(q.msgs)):
+            if k != i:
+                rest.append(q.msgs[k])
+        q.msgs = rest
+        q.bytes -= len(m[1])
+        q.rtime = now_us() // 1000000
+        q.lrpid = g.pid
+        touch(q)
+        return n
+    if (flag & 0x800) != 0:
+        let r = check()
+        return -42 if r == nil else r            # ENOMSG
+    return block(check, -1, -42, () => [q])
+
+func sys_msgctl(g, a):
+    let q = msg_qs[a[0]]
+    if q == nil:
+        return -EINVAL
+    let cmd = a[1] & 0xFF
+    if cmd == 0:
+        q.removed = true
+        touch(q)
+        msg_qs[a[0]] = nil
+        return 0
+    if cmd == 2 or cmd == 12:                    # IPC_STAT, MSG_STAT
+        let b = []
+        for i in range(120):
+            b.append(0)
+        put32(b, 0, q.key)
+        put32(b, 20, 0o666)
+        put64(b, 48, q.stime)
+        put64(b, 56, q.rtime)
+        put64(b, 64, q.ctime)
+        put64(b, 72, q.bytes)
+        put64(b, 80, len(q.msgs))
+        put64(b, 88, q.qbytes)
+        put32(b, 96, q.lspid)
+        put32(b, 100, q.lrpid)
+        return wr(g, a[2], sslcore.concat([b])) if a[2] != 0 else -EFAULT
+    if cmd == 1:                                 # IPC_SET: the queue size
+        let raw = rd(g, a[2], 120)
+        if raw == nil:
+            return -EFAULT
+        let nb = u64(raw, 88)
+        if nb > 0:
+            q.qbytes = nb
+            touch(q)
+        return 0
+    return -EINVAL
+
+# ---- Linux AIO: each request runs when it is submitted, the completions wait for io_getevents ----
+func sys_io_setup(g, a):
+    if a[0] <= 0 or a[0] > 65536:
+        return -EINVAL
+    let id = aio_next
+    aio_next += 1
+    aio_ctxs[id] = {done: [], ev: 0, max: a[0]}
+    let b = []
+    for i in range(8):
+        b.append(0)
+    put64(b, 0, id)
+    return wr(g, a[1], sslcore.concat([b]))
+
+func sys_io_destroy(g, a):
+    if aio_ctxs[a[0]] == nil:
+        return -EINVAL
+    aio_ctxs[a[0]] = nil
+    return 0
+
+func aio_run(g, cb):
+    let op = cb[16] | (cb[17] << 8)
+    let fd = u64(cb, 20) & 0xFFFFFFFF
+    let buf = u64(cb, 24)
+    let n = u64(cb, 32)
+    let off = u64(cb, 40)
+    let r = 0
+    if op == 0:
+        r = sys_pread(g, [fd, buf, n, off, 0, 0])
+    elif op == 1:
+        r = sys_pwrite(g, [fd, buf, n, off, 0, 0])
+    elif op == 2 or op == 3:
+        r = 0 if g.fds[fd] != nil else -EBADF
+    elif op == 6:
+        r = 0
+    else:
+        r = -EINVAL
+    return r
+
+func sys_io_submit(g, a):
+    let c = aio_ctxs[a[0]]
+    if c == nil:
+        return -EINVAL
+    let done = 0
+    for i in range(a[1]):
+        let pb = rd(g, a[2] + i * 8, 8)
+        if pb == nil:
+            return -EFAULT if done == 0 else done
+        let cb = rd(g, u64(pb, 0), 64)
+        if cb == nil:
+            return -EFAULT if done == 0 else done
+        if len(c.done) >= c.max:
+            return -11 if done == 0 else done
+        let r = aio_run(g, cb)
+        c.done.append([u64(cb, 0), u64(pb, 0), r])
+        let fl = cb[56] | (cb[57] << 8) | (cb[58] << 16) | (cb[59] << 24)
+        if (fl & 1) != 0:                        # IOCB_FLAG_RESFD: the completion is signalled on an eventfd
+            let ef = g.fds[cb[60] | (cb[61] << 8) | (cb[62] << 16) | (cb[63] << 24)]
+            if ef != nil and ef.kind == "eventfd":
+                ef.count += 1
+                touch(ef)
+        done += 1
+    touch(c)
+    return done
+
+# io_getevents(ctx, min_nr, nr, events *, timeout *)
+func aio_get(g, a, tpos):
+    let c = aio_ctxs[a[0]]
+    if c == nil:
+        return -EINVAL
+    if a[2] <= 0 or a[1] < 0 or a[1] > a[2]:
+        return -EINVAL
+    let t = ts_ms(g, a[tpos])
+    if t == nil:
+        return -EFAULT
+    func take():
+        let n = imin(len(c.done), a[2])
+        let b = []
+        for i in range(n):
+            let e = c.done[i]
+            let ev = []
+            for k in range(32):
+                ev.append(0)
+            put64(ev, 0, e[0])
+            put64(ev, 8, e[1])
+            put64(ev, 16, e[2])
+            b.append(ev)
+        if n > 0:
+            let r = wr(g, a[3], sslcore.concat(b))
+            if r < 0:
+                return r
+            c.done = c.done.slice(n, len(c.done))
+        return n
+    func check():
+        if len(c.done) >= imax(a[1], 1):
+            return take()
+        return nil
+    if a[1] == 0 and len(c.done) == 0:
+        return 0
+    let r = block(check, t, 0, () => [c])
+    return r
+
+func sys_io_getevents(g, a):
+    return aio_get(g, a, 4)
+
+func sys_io_pgetevents(g, a):
+    return aio_get(g, a, 4)
+
+func sys_io_cancel(g, a):
+    return -EINVAL
+
 func sys_sched_prio(g, a):
     return 99 if a[0] == 1 or a[0] == 2 else 0
 func sys_sched_prio_min(g, a):
@@ -6857,6 +7300,20 @@ func setup():
     table[278] = sys_vmsplice
     table[276] = sys_tee
     table[322] = sys_execveat
+    table[64] = sys_semget
+    table[65] = sys_semop
+    table[66] = sys_semctl
+    table[220] = sys_semtimedop
+    table[68] = sys_msgget
+    table[69] = sys_msgsnd
+    table[70] = sys_msgrcv
+    table[71] = sys_msgctl
+    table[206] = sys_io_setup
+    table[207] = sys_io_destroy
+    table[208] = sys_io_getevents
+    table[209] = sys_io_submit
+    table[210] = sys_io_cancel
+    table[333] = sys_io_pgetevents
     table[434] = sys_pidfd_open
     table[424] = sys_pidfd_send_signal
     table[437] = sys_openat2
