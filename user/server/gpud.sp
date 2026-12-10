@@ -11,6 +11,7 @@
 # The driver itself is os/drivers/vgpu.sp (it needs only uio); this file is the message loop around it.
 import io
 import ipc
+import psys
 import uio
 import vgpu
 import vgl
@@ -41,9 +42,49 @@ let next_res = 100                # and their resources
 let res_blocks = {}
 let seg_cache = {}               # segments of other processes opened for layer_blit
 let running = true
+let watchers = []                 # processes that want to hear when the display changes size ("watch")
+let pend = nil                    # the size the host asked for that has to stay the same for one more look before it is taken (a window being dragged asks for many)
+let next_look = 0
+
+# the host display (a window of the host) has another size: the screen is made again at that size and the watchers are told
+func do_resize(w, h):
+    let free = gpu.resize(w, h)
+    if free == nil:
+        log("resize to " .. to_string(w) .. "x" .. to_string(h) .. " FAILED")
+        return nil
+    for b in free:
+        ipc.shm_close(b[1])
+    log("display resized to " .. to_string(gpu.w) .. "x" .. to_string(gpu.h) .. (", 3D" if gpu.on3d else ", 2D"))
+    for pid in watchers:
+        ipc.send(pid, "resized\t" .. to_string(gpu.w) .. "\t" .. to_string(gpu.h) .. "\t" .. to_string(gpu.w * 4) .. "\t" .. to_string(gpu.blk[0]) .. "\t" .. ("1" if gpu.on3d else "0"))
+
+func look_at_display():
+    let ev = gpu.events()
+    if ev == 0 and pend == nil:
+        return nil
+    let sz = gpu.display_size()
+    if sz == nil or (sz[0] == gpu.w and sz[1] == gpu.h):
+        pend = nil
+        return nil
+    if pend != nil and pend[0] == sz[0] and pend[1] == sz[1]:
+        pend = nil
+        do_resize(sz[0], sz[1])
+    else:
+        pend = sz
+
 while running:
     io.flush()
-    let m = ipc.recv_from()
+    let m = nil
+    if problem == nil:
+        let nowms = psys.ms()
+        if nowms >= next_look:
+            next_look = nowms + 250
+            look_at_display()
+        m = ipc.recv_from(true, 250)
+        if m == nil:
+            continue
+    else:
+        m = ipc.recv_from()
     let src = m[0]
     let q = m[1].split("\t")
     let op = q[0]
@@ -53,6 +94,9 @@ while running:
     elif problem != nil:
         if op == "info":
             ipc.send(src, "err\tENODEV\t" .. problem)
+    elif op == "watch":
+        if not watchers.contains(src):
+            watchers.append(src)
     elif op == "edid":
         if gpu.edid == nil:
             ipc.send(src, "err\tENODEV\tno EDID")

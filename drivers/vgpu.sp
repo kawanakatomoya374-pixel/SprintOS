@@ -27,6 +27,7 @@ const CMD_GET_CAPSET = 0x109
 const CMD_RESOURCE_UNREF = 0x102
 const CMD_CTX_DETACH_RESOURCE = 0x203
 const CMD_CTX_CREATE = 0x200
+const CMD_CTX_DESTROY = 0x201
 const CMD_RESOURCE_CREATE_3D = 0x204
 const CMD_SUBMIT_3D = 0x207
 const CMD_CTX_ATTACH_RESOURCE = 0x202
@@ -116,9 +117,24 @@ export class Gpu:
             if uio.peek32(pm + 16) != 0 and uio.peek32(pm + 8) != 0 and uio.peek32(pm + 12) != 0:
                 w = uio.peek32(pm + 8)
                 h = uio.peek32(pm + 12)
+        let blk = self.make_screen(w, h)
+        if type(blk) == "string":
+            return blk
+        self.w = w
+        self.h = h
+        self.blk = blk
+        if self.vio.devcfg != 0:
+            self.scanouts = uio.peek32(self.vio.devcfg + 8)
+        if (self.vio.features & F_EDID) != 0:
+            self.read_edid(0)
+        if self.virgl:
+            self.read_capsets()
+        return nil
+    # a pixel memory of w x h, the 2D screen resource over it, and the scanout pointed at it: the memory block, or a text saying what failed
+    func make_screen(self, w, h):
         let blk = uio.dma_alloc(w * h * 4)
         # RESOURCE_CREATE_2D
-        r = self.start_cmd(self.ctrl, CMD_RESOURCE_CREATE_2D)
+        let r = self.start_cmd(self.ctrl, CMD_RESOURCE_CREATE_2D)
         uio.poke32(r + 24, RES_SCREEN)
         uio.poke32(r + 28, FMT_B8G8R8X8)
         uio.poke32(r + 32, w)
@@ -144,16 +160,56 @@ export class Gpu:
         uio.poke32(r + 44, RES_SCREEN)
         if not self.command(48):
             return "SET_SCANOUT failed"
+        return blk
+    # the host display has another size: everything that depends on the screen's size is made again (the screen resource and its memory, with 3D the scanout surface,
+    # the desktop texture and the layers). Returns the memory blocks to let go of ([old screen memory, layer memory ...]), or nil when it failed
+    func resize(self, w, h):
+        let free = []
+        let was3d = self.on3d
+        let r = self.start_cmd(self.ctrl, CMD_SET_SCANOUT)          # the scanout off while the surfaces change
+        uio.poke32(r + 24, 0)
+        uio.poke32(r + 28, 0)
+        uio.poke32(r + 32, 0)
+        uio.poke32(r + 36, 0)
+        uio.poke32(r + 40, 0)
+        uio.poke32(r + 44, 0)
+        self.command(48)
+        if was3d:
+            for id in self.layers_ids():
+                let l = self.layers[id]
+                self.layers[id] = nil
+                self.ctx_detach(1, l.res)
+                self.res_unref(l.res)
+                free.append(l.blk)
+            self.layers = {}
+            self.views = {}
+            self.surf = nil
+            self.surf_rect = nil
+            self.has_ext = false
+            for res in [3, 4, 6]:
+                self.ctx_detach(1, res)
+                self.res_unref(res)
+            let c = self.ctx_cmd(CMD_CTX_DESTROY, 1)
+            self.command(24)
+            self.on3d = false
+            self.back3 = nil
+            self.vbo = nil
+        self.res_unref(RES_SCREEN)
+        free.append(self.blk)
+        let blk = self.make_screen(w, h)
+        if type(blk) == "string":
+            return nil
         self.w = w
         self.h = h
         self.blk = blk
-        if self.vio.devcfg != 0:
-            self.scanouts = uio.peek32(self.vio.devcfg + 8)
-        if (self.vio.features & F_EDID) != 0:
-            self.read_edid(0)
-        if self.virgl:
-            self.read_capsets()
-        return nil
+        if was3d and not self.setup3d():
+            return nil
+        return free
+    func layers_ids(self):
+        let ids = []
+        for id in self.layers:
+            ids.append(id)
+        return ids
     # GET_EDID: the monitor's identity and its preferred mode (the first detailed timing descriptor, bytes 54..71)
     func read_edid(self, scanout):
         let r = self.start_cmd(self.ctrl, CMD_GET_EDID)

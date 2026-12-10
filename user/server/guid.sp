@@ -53,6 +53,7 @@ let lay_force = false             # a program's own picture changed: compose aga
 let held = []                     # messages that came while the GPU server was asked something
 let info = nil
 let gpu_pid = nil
+let fb_va = 0                    # where the GPU's pixel memory is mapped here
 for i in range(20):
     gpu_pid = ipc.lookup("gpu")
     if gpu_pid != nil:
@@ -68,6 +69,7 @@ if gpu_pid != nil:
         let r = m[1].split("\t")
         if r[0] == "ok":
             let seg = ipc.shm_open(to_int(r[4]))
+            fb_va = seg[0]
             gdev.fb_use(seg[0], to_int(r[1]), to_int(r[2]), to_int(r[3]))
             info = [to_int(r[1]), to_int(r[2])]
             gpu = gpu_pid
@@ -83,6 +85,8 @@ if info == nil:
     psys.exit(1)
 let W = info[0]
 let H = info[1]
+if gpu != nil:
+    ipc.send(gpu_pid, "watch")        # (no reply: gpud tells when the host display changes its size)
 log("screen " .. to_string(W) .. "x" .. to_string(H))
 
 let fs = vfs.FS()
@@ -1770,6 +1774,52 @@ else:
             input.my = to_int(f[2])
             break
 
+# the host display has another size: gpud made the screen again (new pixel memory, new texture, no layers). The desktop follows: a new canvas, the layers
+# are drawn again, the pointer range of the input driver changes
+func screen_resized(r):
+    let nw = to_int(r[1])
+    let nh = to_int(r[2])
+    let seg = ipc.shm_open(to_int(r[4]))
+    ipc.shm_close(fb_va)
+    fb_va = seg[0]
+    gdev.fb_use(seg[0], nw, nh, to_int(r[3]))
+    W = nw
+    H = nh
+    lay_on = r[5] == "1"
+    for id in keys_of(lay):
+        ipc.shm_close(lay[id].va)                 # (gpud freed the textures)
+    lay = {}
+    lay_last = {}
+    lay_anim = {}
+    lay_ghosts = []
+    lay_busy = false
+    lay_stale = true
+    lay_force = true
+    if settings.scale < 1:
+        S = 2 if W >= 1200 else 1
+    desk.resize(W // S, H // S)
+    log("screen " .. to_string(W) .. "x" .. to_string(H) .. " (logical " .. to_string(W // S) .. "x" .. to_string(H // S) .. ", scale " .. to_string(S) .. ")")
+    if input_pid != nil:
+        io.flush()
+        ipc.send(input_pid, "sub\t" .. to_string(W) .. "\t" .. to_string(H))
+        while true:
+            let m = ipc.recv_from()
+            if m[0] == input_pid and m[1].starts_with("ok"):
+                let f = m[1].split("\t")
+                input.mx = to_int(f[1])
+                input.my = to_int(f[2])
+                break
+            held.append(m)
+    lay_was = false
+    desk.redraw()
+    cursor_to(input.mx, input.my)
+
+func keys_of(t):
+    let out = []
+    for k in t:
+        out.append(k)
+    return out
+
 # ---- main loop ----------------------------------------------------------------------------------
 # The process sleeps in ipc.recv_from() until something happens: an input event from inputd, a request from a client, or the 20 ms frame tick (a timer
 # interrupt of the kernel). No device is polled.
@@ -1844,7 +1894,8 @@ while desk.running:
         elif m[0] == audio_pid():
             pass                                   # answers of the sound server (volume)
         elif gpu != nil and m[0] == gpu_pid:
-            pass                                   # an answer of the GPU server
+            if m[1].starts_with("resized\t"):
+                screen_resized(m[1].split("\t"))
         else:
             serve(m[0], m[1])
         m = ipc.recv_from(false)
