@@ -97,6 +97,8 @@ let beat_n = 0
 let prof_wr = 0
 let prof_wrn = 0
 let prof_rd = 0
+let seccomp_mode = {}             # pid -> 1 strict, 2 filter
+let no_new_privs = {}
 let shm_segs = {}         # System V segments, see sys_shmget
 let shm_next = 1
 let sem_sets = {}         # System V semaphore sets: id -> {key, vals, removed, ev}
@@ -4098,6 +4100,20 @@ func sys_prctl(g, a):
         for i in range(imin(len(t), 15)):
             b[i] = t[i]
         return wr(g, a[1], sslcore.concat([b]))
+    if a[0] == 21:                    # PR_GET_SECCOMP
+        return seccomp_mode[g.pid] ?? 0
+    if a[0] == 22:                    # PR_SET_SECCOMP: accepted, not enforced
+        if a[1] != 1 and a[1] != 2:
+            return -EINVAL
+        seccomp_mode[g.pid] = a[1]
+        return 0
+    if a[0] == 38:                    # PR_SET_NO_NEW_PRIVS
+        if a[1] != 1:
+            return -EINVAL
+        no_new_privs[g.pid] = 1
+        return 0
+    if a[0] == 39:                    # PR_GET_NO_NEW_PRIVS
+        return no_new_privs[g.pid] ?? 0
     return 0
 
 func sys_getgroups(g, a):
@@ -4415,6 +4431,122 @@ func sys_pkey_mprotect(g, a):
 func sys_enotsup(g, a):
     return -95
 
+
+# ---- seccomp: a filter is checked and accepted but NOT enforced (a program that sandboxes itself runs, without the sandbox) ----
+
+func sys_seccomp(g, a):
+    let op = a[0]
+    if op == 0:                                   # SECCOMP_SET_MODE_STRICT
+        if a[1] != 0:
+            return -EINVAL
+        seccomp_mode[g.pid] = 1
+        return 0
+    if op == 1:                                   # SECCOMP_SET_MODE_FILTER
+        if (a[1] & ~0x37) != 0 or (a[1] & 8) != 0:
+            return -EINVAL                        # unknown flags; no notification fd (SECCOMP_FILTER_FLAG_NEW_LISTENER)
+        let fp = rd(g, a[2], 16)
+        if fp == nil:
+            return -EFAULT
+        let n = u16(fp, 0)
+        if n == 0 or n > 4096:
+            return -EINVAL
+        if rd(g, u64(fp, 8), n * 8) == nil:
+            return -EFAULT
+        seccomp_mode[g.pid] = 2
+        return 0
+    if op == 2:                                   # SECCOMP_GET_ACTION_AVAIL
+        let ab = rd(g, a[2], 4)
+        if ab == nil:
+            return -EFAULT
+        let act = u32(ab, 0)
+        for k in [0x80000000, 0, 0x30000, 0x50000, 0x7ff00000, 0x7ffc0000, 0x7fff0000]:
+            if act == k:
+                return 0
+        return -95
+    if op == 3:                                   # SECCOMP_GET_NOTIF_SIZES: seccomp_notif, seccomp_notif_resp, seccomp_data
+        let b = [0, 0, 0, 0, 0, 0]
+        put16(b, 0, 80)
+        put16(b, 2, 24)
+        put16(b, 4, 64)
+        return wr(g, a[2], sslcore.concat([b]))
+    return -EINVAL
+
+# kcmp(pid1, pid2, type, idx1, idx2): 0 when the two are the same thing, 1 / 2 for an order
+func sys_kcmp(g, a):
+    let p1 = guests[i32(a[0])]
+    let p2 = guests[i32(a[1])]
+    if p1 == nil or p2 == nil:
+        return -3
+    let ty = a[2]
+    if ty == 0:                                   # KCMP_FILE
+        let f1 = p1.fds[i32(a[3])]
+        let f2 = p2.fds[i32(a[4])]
+        if f1 == nil or f2 == nil:
+            return -EBADF
+        return 0 if f1 == f2 else 1
+    if ty >= 1 and ty <= 6:                       # VM, FILES, FS, SIGHAND, IO, SYSVSEM: threads of one program share them, programs do not
+        return 0 if p1 == p2 else 1
+    if ty == 7:
+        return -EINVAL
+    return -EINVAL
+
+func sys_pidfd_getfd(g, a):
+    let f = g.fds[i32(a[0])]
+    if f == nil or f.kind != "pidfd":
+        return -EBADF
+    if a[2] != 0:
+        return -EINVAL
+    let t = guests[f.pid]
+    if t == nil:
+        return -3
+    let o = t.fds[i32(a[1])]
+    if o == nil:
+        return -EBADF
+    let n = g.alloc_fd(o)
+    g.cx[n] = true
+    return n
+
+# process_madvise: the advice is a hint, so this only checks the descriptor and counts the bytes
+func sys_process_madvise(g, a):
+    let f = g.fds[i32(a[0])]
+    if f == nil or f.kind != "pidfd":
+        return -EBADF
+    if a[4] != 0 or a[2] > 1024:
+        return -EINVAL
+    let iov = rd(g, a[1], a[2] * 16)
+    if iov == nil:
+        return -EFAULT
+    let total = 0
+    for i in range(a[2]):
+        total += u64(iov, i * 16 + 8)
+    return total
+
+func sys_process_mrelease(g, a):
+    let f = g.fds[i32(a[0])]
+    if f == nil or f.kind != "pidfd":
+        return -EBADF
+    if a[1] != 0:
+        return -EINVAL
+    return -EINVAL if guests[f.pid] != nil else 0     # only a process that is exiting can be released
+
+func sys_memfd_secret(g, a):
+    if (a[0] & ~0o2000000) != 0:
+        return -EINVAL
+    let n = sys_memfd_create(g, [0, 0])
+    if type(n) == "int" and n >= 0 and (a[0] & 0o2000000) != 0:
+        g.cx[n] = true
+    return n
+
+# futex_waitv for one futex (a wait on several at once is not supported): struct futex_waitv {u64 val; u64 uaddr; u32 flags; u32 pad}
+func sys_futex_waitv(g, a):
+    if a[1] != 1 or a[2] != 0:
+        return -EINVAL
+    let w = rd(g, a[0], 24)
+    if w == nil:
+        return -EFAULT
+    if (u32(w, 16) & 3) != 2:
+        return -EINVAL
+    return sys_futex(g, [u64(w, 8), 9, u64(w, 0), a[3], 0, 0xffffffff])
 
 func sys_membarrier(g, a):
     return 0
@@ -7852,6 +7984,15 @@ func setup():
     for n in [237, 238, 256]:
         table[n] = sys_zero           # mbind, set_mempolicy, migrate_pages
     table[239] = sys_get_mempolicy
+    table[317] = sys_seccomp
+    table[312] = sys_kcmp
+    table[438] = sys_pidfd_getfd
+    table[440] = sys_process_madvise
+    table[447] = sys_memfd_secret
+    table[448] = sys_process_mrelease
+    table[449] = sys_futex_waitv
+    for n in [321, 323, 300, 301]:
+        table[n] = sys_eperm          # bpf, userfaultfd, fanotify: not available to this container (landlock and the new mount API stay ENOSYS: a program falls back)
     table[219] = sys_restart_syscall
     table[303] = sys_enotsup           # name_to_handle_at
     table[329] = sys_pkey_mprotect
