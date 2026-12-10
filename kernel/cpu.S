@@ -57,6 +57,7 @@ enter_user:
 /* every interrupt/exception stub lands here with [vec][err][rip][cs][rflags][rsp][ss] on the stack */
     .global isr_common
 isr_common:
+    cld                                 /* an interrupt gate does not clear DF: a program trapped between its std and cld would make the kernel's rep stos/movs run downwards */
     testb $3, 24(%rsp)
     jz kernel_trap
     swapgs
