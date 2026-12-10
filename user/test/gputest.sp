@@ -26,6 +26,11 @@ if r[0] != "ok":
 let w = to_int(r[1])
 let h = to_int(r[2])
 let seg = ipc.shm_open(to_int(r[4]))
+ipc.send(pid, "edid")
+let ed = ipc.recv().split("\t")
+say("edid " .. ed.join(" "))
+ipc.send(pid, "events")
+say("events " .. ipc.recv().split("\t").join(" "))
 say("screen " .. to_string(w) .. "x" .. to_string(h) .. " pitch " .. r[3])
 let colors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00]
 for y in range(h):

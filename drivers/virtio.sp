@@ -17,6 +17,7 @@ export class Virtio:
     let features = 0
     let notify = 0
     let notify_mult = 0
+    let devcfg = 0                  # the device-specific configuration (capability type 4), 0 when the device has none
     let bdf = nil
     func init(self, bdf):
         self.bdf = bdf
@@ -49,6 +50,8 @@ export class Virtio:
         self.common = bar_va(caps["1"]) + caps["1"].off
         self.notify = bar_va(caps["2"]) + caps["2"].off
         self.notify_mult = caps["2"].mult
+        if "4" in caps:
+            self.devcfg = bar_va(caps["4"]) + caps["4"].off
     func status(self):
         return uio.peek8(self.common + 20)
     func set_status(self, v):

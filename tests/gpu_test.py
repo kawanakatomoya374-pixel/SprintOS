@@ -2,7 +2,7 @@
 """The GPU as a user-space server. Boot a SprintOS image (init=gputest) on QEMU with a virtio-vga device: gpud (ring 3) finds it on the PCI bus, maps
 its registers, sets up the virtqueues in DMA memory, creates a 2D resource and points the scanout at it. gputest fills the screen with four colour bands
 through the shared pixel memory and asks gpud to flush; the test takes QEMU's screendump of the virtio scanout and checks the pixels."""
-import os, socket, subprocess, sys, time
+import os, re, socket, subprocess, sys, time
 IMG = sys.argv[1]
 OUT = os.path.join(os.path.dirname(IMG), "shots")
 os.makedirs(OUT, exist_ok=True)
@@ -13,7 +13,7 @@ fails = []
 def check(c, what):
     print(("ok   " if c else "FAIL ") + what)
     if not c: fails.append(what)
-q = subprocess.Popen(["qemu-system-x86_64", "-m", "256", "-smp", "2", "-drive", "format=raw,file=" + IMG, "-device", "virtio-vga", "-display", "none",
+q = subprocess.Popen(["qemu-system-x86_64", "-m", "256", "-smp", "2", "-drive", "format=raw,file=" + IMG, "-device", "virtio-vga,edid=on,xres=1280,yres=800", "-display", "none",
                       "-no-reboot", "-serial", "file:" + ser, "-monitor", "unix:" + mon + ",server,nowait"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     for _ in range(100):
@@ -28,6 +28,9 @@ try:
     s.send(("screendump " + shot + "\n").encode()); time.sleep(1.5)
     L = log()
     check("[gpud] VirtIO-GPU ready" in L, "gpud (a user process) found the virtio-gpu, set up its queues and created the screen resource")
+    m = re.search(r"\[gputest\] edid ok (\d+) (\d+) (.*?) (\d+)\r?$", L, re.M)
+    check(m is not None and (int(m.group(1)), int(m.group(2))) == (1280, 800), "gpud read the monitor's EDID: preferred mode " + (m.group(1) + "x" + m.group(2) + " " + m.group(3) if m else "none"))
+    check("[gputest] events ok" in L, "the device's event bits can be read and acknowledged")
     check("[gputest] cursor image: ok" in L, "the hardware cursor image was accepted")
     check("[gputest] drawn" in L, "a client drew into the screen's shared pixel memory and flushed")
     d = open(shot, "rb").read()

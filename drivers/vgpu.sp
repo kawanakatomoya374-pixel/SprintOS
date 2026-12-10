@@ -11,6 +11,7 @@ import uio
 import pci
 import virtio
 import vgl
+import str
 
 const VIRTIO_VENDOR = 0x1AF4
 const GPU_DEVICE = 0x1050          # 0x1040 + virtio device id 16
@@ -37,6 +38,10 @@ const RESP_OK = 0x1100
 const RESP_OK_DISPLAY_INFO = 0x1101
 const RESP_OK_CAPSET_INFO = 0x1102
 const F_VIRGL = 1
+const F_EDID = 2
+const CMD_GET_EDID = 0x10A
+const RESP_OK_EDID = 0x1104
+const EVENT_DISPLAY = 1
 const FMT_B8G8R8A8 = 1
 const FMT_B8G8R8X8 = 2
 const RES_SCREEN = 1
@@ -68,6 +73,11 @@ export class Gpu:
     let abig = nil                   # the buffers of submit3d_async
     let apos = 0
     let apend = 0
+    let edid = nil                   # the monitor's EDID block (128 bytes) of scanout 0, nil when the device has none
+    let edid_w = 0                   # the preferred mode in it (0 when there is no EDID)
+    let edid_h = 0
+    let edid_name = nil              # the monitor name descriptor
+    let scanouts = 1
     let capsets = nil                # [[capset id, max version, max size], ...] (id 1 = VIRGL, 2 = VIRGL2)
     func init(self):
         self.cursor_hot = [0, 0]
@@ -87,7 +97,7 @@ export class Gpu:
         if bdf == nil:
             return "no VirtIO-GPU on the PCI bus"
         self.vio = virtio.Virtio(bdf)
-        if not self.vio.begin(F_VIRGL):
+        if not self.vio.begin(F_VIRGL | F_EDID):
             return "feature negotiation failed"
         self.ctrl = virtio.Queue(self.vio, 0, 64)
         try:
@@ -137,8 +147,58 @@ export class Gpu:
         self.w = w
         self.h = h
         self.blk = blk
+        if self.vio.devcfg != 0:
+            self.scanouts = uio.peek32(self.vio.devcfg + 8)
+        if (self.vio.features & F_EDID) != 0:
+            self.read_edid(0)
         if self.virgl:
             self.read_capsets()
+        return nil
+    # GET_EDID: the monitor's identity and its preferred mode (the first detailed timing descriptor, bytes 54..71)
+    func read_edid(self, scanout):
+        let r = self.start_cmd(self.ctrl, CMD_GET_EDID)
+        uio.poke32(r + 24, scanout)
+        uio.poke32(r + 28, 0)
+        if not self.ctrl.submit(32, 24 + 8 + 1024):
+            return false
+        let rp = self.ctrl.resp_va()
+        if uio.peek32(rp) != RESP_OK_EDID:
+            return false
+        let n = uio.peek32(rp + 24)
+        if n < 128 or n > 1024:
+            return false
+        let b = uio.mem_get(rp + 32, 128)
+        if b[0] != 0 or b[1] != 255 or b[7] != 0:        # the 8-byte header 00 FF FF FF FF FF FF 00
+            return false
+        self.edid = b
+        if b[54] != 0 or b[55] != 0:                      # a detailed timing descriptor (its pixel clock is not 0)
+            self.edid_w = b[56] | ((b[58] & 0xF0) << 4)
+            self.edid_h = b[59] | ((b[61] & 0xF0) << 4)
+        for off in [54, 72, 90, 108]:
+            if b[off] == 0 and b[off + 1] == 0 and b[off + 3] == 0xFC:      # a monitor name descriptor: text up to the newline
+                let name = []
+                for i in range(13):
+                    let c = b[off + 5 + i]
+                    if c == 10 or c == 0:
+                        break
+                    name.append(c)
+                self.edid_name = str.from_bytes(name).trim()
+        return true
+    # the device's event bits (VIRTIO_GPU_EVENT_DISPLAY: the display changed, e.g. the host window was resized); they are acknowledged here
+    func events(self):
+        if self.vio.devcfg == 0:
+            return 0
+        let e = uio.peek32(self.vio.devcfg)
+        if e != 0:
+            uio.poke32(self.vio.devcfg + 4, e)
+        return e
+    # the size the host display asks for now (GET_DISPLAY_INFO of scanout 0): [w, h] or nil when it is off
+    func display_size(self):
+        let r = self.start_cmd(self.ctrl, CMD_GET_DISPLAY_INFO)
+        if self.ctrl.submit(24, 24 + 16 * 24) and uio.peek32(self.ctrl.resp_va()) == RESP_OK_DISPLAY_INFO:
+            let pm = self.ctrl.resp_va() + 24
+            if uio.peek32(pm + 16) != 0 and uio.peek32(pm + 8) != 0 and uio.peek32(pm + 12) != 0:
+                return [uio.peek32(pm + 8), uio.peek32(pm + 12)]
         return nil
     # GET_CAPSET_INFO for index 0, 1, 2 ...: the 3D command sets the host renderer speaks
     func read_capsets(self):

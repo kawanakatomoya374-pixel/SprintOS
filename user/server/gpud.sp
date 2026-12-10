@@ -30,7 +30,7 @@ let problem = gpu.open()
 if problem != nil:
     log("no GPU: " .. problem)
 else:
-    log("VirtIO-GPU ready: " .. to_string(gpu.w) .. "x" .. to_string(gpu.h) .. ", control queue " .. to_string(gpu.ctrl.size) .. ", cursor queue " .. ("yes" if gpu.curq != nil else "no") .. ", 3D " .. ("VirGL, capsets " .. caps_text(gpu.capsets) if gpu.virgl else "no"))
+    log("VirtIO-GPU ready: " .. to_string(gpu.w) .. "x" .. to_string(gpu.h) .. ", control queue " .. to_string(gpu.ctrl.size) .. ", cursor queue " .. ("yes" if gpu.curq != nil else "no") .. ", EDID " .. (to_string(gpu.edid_w) .. "x" .. to_string(gpu.edid_h) .. " " .. (gpu.edid_name ?? "") if gpu.edid != nil else "none") .. ", scanouts " .. to_string(gpu.scanouts) .. ", 3D " .. ("VirGL, capsets " .. caps_text(gpu.capsets) if gpu.virgl else "no"))
 if problem == nil and gpu.virgl:
     # with 3D the desktop goes through the GPU as well: its pixels are a texture, a shader draws them into the scanout surface
     let ok3 = gpu.setup3d()
@@ -53,6 +53,13 @@ while running:
     elif problem != nil:
         if op == "info":
             ipc.send(src, "err\tENODEV\t" .. problem)
+    elif op == "edid":
+        if gpu.edid == nil:
+            ipc.send(src, "err\tENODEV\tno EDID")
+        else:
+            ipc.send(src, "ok\t" .. to_string(gpu.edid_w) .. "\t" .. to_string(gpu.edid_h) .. "\t" .. (gpu.edid_name ?? "") .. "\t" .. to_string(gpu.scanouts))
+    elif op == "events":
+        ipc.send(src, "ok\t" .. to_string(gpu.events()))
     elif op == "info":
         ipc.send(src, "ok\t" .. to_string(gpu.w) .. "\t" .. to_string(gpu.h) .. "\t" .. to_string(gpu.w * 4) .. "\t" .. to_string(gpu.blk[0]) .. "\t" .. ("1" if gpu.on3d else "0"))
     elif op == "clear3d":
