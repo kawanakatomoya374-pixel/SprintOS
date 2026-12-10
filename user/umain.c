@@ -135,6 +135,7 @@ int main(int argc, char **argv) {
     sp_config_init(&cfg);
     cfg.capabilities = SP_CAP_STDIO_WRITE | SP_CAP_CLOCK;
     cfg.limits.max_heap_bytes = 512u << 20; /* linuxd caches files and holds big buffers for programs like WebKit; the pages come from the machine's memory */
+    cfg.limits.max_native_roots = 65536;    /* vmr.list makes two values per memory region and a browser has thousands (the default 256 killed linuxd at /proc/self/maps) */
     cfg.write = write_out;
     cfg.loader = load_source;
     SpVM *vm;
@@ -158,6 +159,7 @@ int main(int argc, char **argv) {
             const SpDiagnostic *d = sp_diagnostic(vm, i);
             (void)fprintf(stderr, "[%s] uncaught %s: %s (%s:%u)\n", entry, d->kind, d->message, d->file ? d->file : "?", d->line);
         }
+        if (st == SP_E_MEMORY) (void)fprintf(stderr, "[%s] out of memory (heap limit %u MiB)\n", entry, (unsigned)(cfg.limits.max_heap_bytes >> 20));
         (void)fprintf(stderr, "[%s] ended with status %d\n", entry, (int)st);
         (void)fflush(stderr);
     }

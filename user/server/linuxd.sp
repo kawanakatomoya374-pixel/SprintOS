@@ -503,6 +503,13 @@ func hexn(v):
         return "0"
     let d = "0123456789abcdef"
     let out = ""
+    if v < 0:
+        # an address at or above 2^63 is a negative int: >> keeps the sign, so count 16 nibbles instead of waiting for zero
+        for i in range(16):
+            let sh = 60 - 4 * i
+            let nib = (v >> sh) & 15
+            out = out .. d.slice(nib, nib + 1)
+        return out
     let x = v
     while x > 0:
         out = d.slice(x & 15, (x & 15) + 1) .. out

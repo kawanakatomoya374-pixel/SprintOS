@@ -271,6 +271,35 @@ static SpStatus v_top(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     return SP_OK;
 }
 
+/* check(h) -> [regions with an unknown name, longest name, regions out of order or empty] (a diagnostic) */
+static SpStatus v_check(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    Set *s = get_set(vm, argv[0]);
+    if (!s) return SP_E_RUNTIME;
+    int64_t bad = 0, longest = 0, order = 0;
+    for (size_t i = 0; i < s->n; i++) {
+        const Reg *r = &s->r[i];
+        if (r->name < 0 || (size_t)r->name >= nnames) { bad++; continue; }
+        size_t l = strlen(names[r->name]);
+        if ((int64_t)l > longest) longest = (int64_t)l;
+        if (r->b <= r->a || (i && s->r[i - 1].b > r->a)) order++;
+    }
+    SpValue arr;
+    if (sp_new_array(vm, 3, &arr) != SP_OK) return SP_E_RUNTIME;
+    if (sp_array_push(vm, arr, sp_int(bad)) != SP_OK || sp_array_push(vm, arr, sp_int(longest)) != SP_OK || sp_array_push(vm, arr, sp_int(order)) != SP_OK) return SP_E_RUNTIME;
+    *ret = arr;
+    return SP_OK;
+}
+
+/* count(h) -> how many regions the set holds */
+static SpStatus v_count(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
+    (void)argc;
+    Set *s = get_set(vm, argv[0]);
+    if (!s) return SP_E_RUNTIME;
+    *ret = sp_int((int64_t)s->n);
+    return SP_OK;
+}
+
 /* list(h) -> [[a, b, prot, name], ...] in address order */
 static SpStatus v_list(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
@@ -290,7 +319,7 @@ static const SpNativeDesc vmr_fns[] = {
     {"new", 0, 0, 0, 0, v_new}, {"drop", 1, 1, 0, 0, v_drop}, {"clear", 1, 1, 0, 0, v_clear},
     {"clone", 1, 1, 0, SP_NATIVE_ALLOCATES, v_clone}, {"add", 5, 5, 0, 0, v_add}, {"remove", 3, 3, 0, 0, v_remove},
     {"protect", 4, 4, 0, 0, v_protect}, {"find", 2, 2, 0, SP_NATIVE_ALLOCATES, v_find}, {"free", 3, 3, 0, 0, v_free},
-    {"top", 3, 3, 0, 0, v_top}, {"list", 1, 1, 0, SP_NATIVE_ALLOCATES, v_list},
+    {"top", 3, 3, 0, 0, v_top}, {"list", 1, 1, 0, SP_NATIVE_ALLOCATES, v_list}, {"count", 1, 1, 0, 0, v_count}, {"check", 1, 1, 0, SP_NATIVE_ALLOCATES, v_check},
 };
 
 int uvmr_register(SpVM *vm) {

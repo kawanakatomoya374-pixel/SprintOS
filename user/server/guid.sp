@@ -200,7 +200,7 @@ func load_settings():
                 settings.animtest = true               # a test aid: the desktop minimises, restores and maximises its top window by itself
             if "dragtest" in v and v.dragtest == true:
                 settings.dragtest = true               # a test aid: the top window is moved by the desktop itself once a second
-            if "debug" in v and (v.debug == "beat" or v.debug == "prof"):
+            if "debug" in v and (v.debug == "beat" or v.debug == "prof" or v.debug == "trace"):
                 settings.debug = v.debug
             elif "debug" in v and v.debug == true:
                 settings.debug = true                  # a test aid: the screens of the terminal windows are written to the log

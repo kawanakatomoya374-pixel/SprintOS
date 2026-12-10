@@ -102,7 +102,7 @@ __attribute__((noreturn)) void exception_report(uint64_t vec, uint64_t err, uint
         put_hex((uint64_t)(uintptr_t)sp);
         serial_puts("\n");
         for (int i = 0; i < 64; i++) {
-            if (sp[i] >= 0x100000 && sp[i] < 0x1bd000) {
+            if (sp[i] >= 0x100000 && sp[i] < 0x230000) {
                 serial_puts("  ret ");
                 put_hex(sp[i]);
                 serial_puts("\n");
