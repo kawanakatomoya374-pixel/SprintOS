@@ -242,6 +242,22 @@ let sharedfiles = {}      # path -> [kernel segment id, linuxd's own address of 
 let open_desc = {}        # path -> the open file descriptions that use it
 let unlinked_n = 0
 
+const IN_MODIFY = 0x2
+const IN_ATTRIB = 0x4
+const IN_CLOSE_WRITE = 0x8
+const IN_CLOSE_NOWRITE = 0x10
+const IN_OPEN = 0x20
+const IN_MOVED_FROM = 0x40
+const IN_MOVED_TO = 0x80
+const IN_CREATE = 0x100
+const IN_DELETE = 0x200
+const IN_DELETE_SELF = 0x400
+const IN_MOVE_SELF = 0x800
+const IN_IGNORED = 0x8000
+const IN_ISDIR = 0x40000000
+let inotifies = []
+let ino_cookie = 0
+
 func new_file(g, p, acc, flags):
     let d = {kind: "file", path: p, pos: 0, readable: acc != 1, writable: acc != 0, append: (flags & 0o2000) != 0}
     let l = open_desc[p]
@@ -249,6 +265,7 @@ func new_file(g, p, acc, flags):
         l = []
         open_desc[p] = l
     l.append(d)
+    ino_event(p, IN_OPEN)
     return g.alloc_fd(d)
 
 # a file of the volume goes away: when someone has it open it is renamed to a hidden name and deleted with the last close
@@ -305,7 +322,15 @@ func fclose(f):
     if f.refs > 0:
         return nil
     if f.kind == "file":
+        ino_event(f.path, IN_CLOSE_WRITE if f.writable else IN_CLOSE_NOWRITE)
         file_released(f)
+    if f.kind == "inotify":
+        let keep = []
+        for x in inotifies:
+            if x != f:
+                keep.append(x)
+        inotifies = keep
+        return nil
     if f.kind == "sock":
         sock_close(f)
         return nil
@@ -778,6 +803,7 @@ func do_write(g, f, b):
         catch e:
             return -errno_of(e.kind)
         f.pos += len(b)
+        ino_event(f.path, IN_MODIFY)
         return len(b)
     if f.kind == "null":
         return len(b)
@@ -876,6 +902,8 @@ func sys_read(g, a):
         return timerfd_read(g, f, a[1])
     if f.kind == "signalfd":
         return signalfd_read(g, f, a[1], a[2])
+    if f.kind == "inotify":
+        return inotify_read(g, f, a[1], a[2])
     if f.kind == "ptm" or f.kind == "pts":
         return pty_read(g, f, a)
     if f.kind == "pipe":
@@ -1014,6 +1042,7 @@ func do_open(g, path, flags, mode):
             fs.write_bytes(p, sslcore.concat([[]]), 0, true)
         catch e:
             return -errno_of(e.kind)
+        ino_event(p, IN_CREATE)
         return new_file(g, p, acc, flags)
     if st.kind == "dir":
         if acc != 0:
@@ -1282,28 +1311,35 @@ func sys_mkdir(g, a):
         fs.mkdir(abspath(g, path))
     catch e:
         return -errno_of(e.kind)
+    ino_event(abspath(g, path), IN_CREATE | IN_ISDIR)
     return 0
 
 func sys_unlink(g, a):
     let path = cstr(g, a[0])
     if path == nil:
         return -EFAULT
+    let up = abspath_nf(g, path)
     try:
         links_changed()
-        unlink_path(abspath_nf(g, path))
+        unlink_path(up)
     catch e:
         return -errno_of(e.kind)
+    ino_event(up, IN_DELETE)
+    ino_event(up, IN_DELETE_SELF)
     return 0
 
 func sys_rmdir(g, a):
     let path = cstr(g, a[0])
     if path == nil:
         return -EFAULT
+    let rp = abspath_nf(g, path)
     try:
         links_changed()
-        fs.rmdir(abspath_nf(g, path))
+        fs.rmdir(rp)
     catch e:
         return -errno_of(e.kind)
+    ino_event(rp, IN_DELETE | IN_ISDIR)
+    ino_event(rp, IN_DELETE_SELF | IN_ISDIR)
     return 0
 
 func sys_rename(g, a):
@@ -1311,11 +1347,15 @@ func sys_rename(g, a):
     let p2 = cstr(g, a[1])
     if p1 == nil or p2 == nil:
         return -EFAULT
+    let o1 = abspath_nf(g, p1)
+    let o2 = abspath_nf(g, p2)
+    let dir1 = ino_isdir(o1) if len(inotifies) > 0 else false
     try:
         links_changed()
-        fs.rename(abspath_nf(g, p1), abspath_nf(g, p2))
+        fs.rename(o1, o2)
     catch e:
         return -errno_of(e.kind)
+    ino_rename(o1, o2, dir1)
     return 0
 
 func sys_ftruncate(g, a):
@@ -1326,6 +1366,7 @@ func sys_ftruncate(g, a):
         fs.truncate(f.path, a[1])
     catch e:
         return -errno_of(e.kind)
+    ino_event(f.path, IN_MODIFY)
     return 0
 
 # fallocate(fd, mode, offset, len): the file grows to offset + len (posix_fallocate; Firefox sizes its shared memory with it); KEEP_SIZE and the hole modes change nothing here
@@ -3781,6 +3822,7 @@ func sys_truncate(g, a):
         fs.truncate(abspath(g, path), a[1])
     catch e:
         return -errno_of(e.kind)
+    ino_event(abspath(g, path), IN_MODIFY)
     return 0
 
 func sys_fchdir(g, a):
@@ -3818,6 +3860,7 @@ func sys_mkdirat(g, a):
         fs.mkdir(p)
     catch e:
         return -errno_of(e.kind)
+    ino_event(p, IN_CREATE | IN_ISDIR)
     return 0
 
 func sys_unlinkat(g, a):
@@ -3827,14 +3870,17 @@ func sys_unlinkat(g, a):
     let p = at_path(g, a[0], path, false)
     if p == nil:
         return -EBADF
+    let isd = (a[2] & 0x200) != 0
     try:
         links_changed()
-        if (a[2] & 0x200) != 0:
+        if isd:
             fs.rmdir(p)
         else:
             unlink_path(p)
     catch e:
         return -errno_of(e.kind)
+    ino_event(p, IN_DELETE | (IN_ISDIR if isd else 0))
+    ino_event(p, IN_DELETE_SELF | (IN_ISDIR if isd else 0))
     return 0
 
 func sys_renameat(g, a):
@@ -3847,10 +3893,12 @@ func sys_renameat(g, a):
     links_changed()
     if x == nil or y == nil:
         return -EBADF
+    let dirx = ino_isdir(x) if len(inotifies) > 0 else false
     try:
         fs.rename(x, y)
     catch e:
         return -errno_of(e.kind)
+    ino_rename(x, y, dirx)
     return 0
 
 func sys_readlinkat(g, a):
@@ -4103,6 +4151,7 @@ func do_chmod(p, mode):
         fs.chmod(p, mode & 0o7777)
     catch e:
         return -errno_of(e.kind)
+    ino_event(p, IN_ATTRIB)
     return 0
 
 func sys_chmod(g, a):
@@ -4127,6 +4176,7 @@ func do_utime(p, at, mt):
         fs.utime(p, at, mt)
     catch e:
         return -errno_of(e.kind)
+    ino_event(p, IN_ATTRIB)
     return 0
 
 const UTIME_NOW = 0x3fffffff
@@ -4370,7 +4420,7 @@ func watch_of(f):
         return f.pipe
     if k == "sock":
         return net_obj if (f.conn != nil or f.usock != nil or f.tl != nil) else f
-    if k == "eventfd" or k == "epoll":
+    if k == "eventfd" or k == "epoll" or k == "inotify":
         return f
     if k == "file" or k == "null" or k == "zero" or k == "random" or k == "dir" or k == "mem" or k == "console" or k == "stdin":
         return false
@@ -4524,6 +4574,8 @@ func fd_ready(f):
         return rs
     if k == "eventfd":
         return (POLLIN if f.count > 0 else 0) | POLLOUT
+    if k == "inotify":
+        return (POLLIN if len(f.q) > 0 else 0)
     if k == "pidfd":                         # readable once the process has ended
         return 0 if guests[f.pid] != nil else (POLLIN | POLLHUP)
     if k == "timerfd":
@@ -6257,13 +6309,155 @@ func sys_memfd_create(g, a):
         unlink_path(path)                          # anonymous: the name goes at once, the data stays until the last close
     return mfd
 
-# inotify: the descriptor exists and can be polled, but nothing ever changes under it (Firefox only wants it not to fail)
-let inotify_wd = 0
+# ---- inotify: events for what the Linux programs do through this server (every file operation of every guest passes here) ----
+# A watch is on an absolute path: a directory watch sees its children (with their names), a file watch sees the file itself.
+func ino_split(p):
+    let parts = []
+    for x in p.split("/"):
+        if x != "":
+            parts.append(x)
+    if len(parts) == 0:
+        return ["/", ""]
+    let d = ""
+    for i in range(len(parts) - 1):
+        d = d .. "/" .. parts[i]
+    return [d if d != "" else "/", parts[len(parts) - 1]]
+
+func ino_queue(f, wd, mask, cookie, name):
+    let n = len(f.q)
+    if n > 0:                                   # the same event as the last one still unread is merged (as Linux does)
+        let l = f.q[n - 1]
+        if l.wd == wd and l.mask == mask and l.cookie == cookie and l.name == name:
+            return nil
+    if n >= 16384:
+        return nil
+    f.q.append({wd: wd, mask: mask, cookie: cookie, name: name})
+    f.seq = (f.seq ?? 0) + 1
+    touch(f)
+
+func ino_drop(f, wd):
+    f.watches[wd] = nil
+    ino_queue(f, wd, IN_IGNORED, 0, "")
+
+# something happened to path (mask: the IN_* bits, with IN_ISDIR for a directory)
+func ino_event(path, mask, cookie = 0):
+    if len(inotifies) == 0:
+        return nil
+    let sp2 = ino_split(path)
+    let bits = mask & 0xfff
+    for f in inotifies:
+        let gone = []
+        for wd in f.watches:
+            let w = f.watches[wd]
+            if w == nil or (w.mask & bits) == 0:
+                continue
+            if w.path == sp2[0] and sp2[1] != "":
+                ino_queue(f, wd, mask, cookie, sp2[1])
+            elif w.path == path:
+                if (bits & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)) == 0:
+                    ino_queue(f, wd, mask, cookie, "")
+                    if (bits & IN_DELETE_SELF) != 0:
+                        gone.append(wd)
+                    elif (w.mask & 0x80000000) != 0:
+                        gone.append(wd)
+                    continue
+            if (w.mask & 0x80000000) != 0 and w.path == sp2[0]:        # IN_ONESHOT
+                gone.append(wd)
+        for wd in gone:
+            if f.watches[wd] != nil:
+                ino_drop(f, wd)
+
+func ino_isdir(p):
+    try:
+        return fs.exists(p) and fs.stat(p).kind == "dir"
+    catch e:
+        return false
+
+func ino_rename(old, new_, isdir):
+    if len(inotifies) == 0:
+        return nil
+    ino_cookie += 1
+    let fl = IN_ISDIR if isdir else 0
+    ino_event(old, IN_MOVED_FROM | fl, ino_cookie)
+    ino_event(new_, IN_MOVED_TO | fl, ino_cookie)
+    ino_event(old, IN_MOVE_SELF | fl, 0)
+
 func sys_inotify_init(g, a):
-    return g.alloc_fd({kind: "eventfd", count: 0, sem: false, nonblock: (a[0] & 0o4000) != 0})
+    let fd = g.alloc_fd({kind: "inotify", q: [], watches: {}, nextwd: 1, nonblock: (a[0] & 0o4000) != 0, ev: 0})
+    if fd >= 0:
+        inotifies.append(g.fds[fd])
+        if (a[0] & 0o2000000) != 0:
+            g.cx[fd] = true
+    return fd
+
 func sys_inotify_add_watch(g, a):
-    inotify_wd += 1
-    return inotify_wd
+    let f = g.fds[a[0]]
+    if f == nil or f.kind != "inotify":
+        return -EBADF
+    let path = cstr(g, a[1])
+    if path == nil:
+        return -EFAULT
+    let p = abspath(g, path)
+    let mask = a[2]
+    if (mask & 0xfff) == 0 and (mask & 0xc0000000) == 0:
+        return -EINVAL
+    try:
+        if not fs.exists(p):
+            return -ENOENT
+        if (mask & 0x01000000) != 0 and fs.stat(p).kind != "dir":
+            return -ENOTDIR
+    catch e:
+        return -errno_of(e.kind)
+    for wd in f.watches:
+        let w = f.watches[wd]
+        if w != nil and w.path == p:
+            w.mask = (w.mask | mask) if (mask & 0x20000000) != 0 else mask
+            return wd
+    let wd = f.nextwd
+    f.nextwd += 1
+    f.watches[wd] = {path: p, mask: mask}
+    return wd
+
+func sys_inotify_rm_watch(g, a):
+    let f = g.fds[a[0]]
+    if f == nil or f.kind != "inotify":
+        return -EBADF
+    if f.watches[a[1]] == nil:
+        return -EINVAL
+    ino_drop(f, a[1])
+    return 0
+
+func inotify_read(g, f, buf, size):
+    func check():
+        if len(f.q) == 0:
+            return nil
+        let out = []
+        let used = 0
+        while len(f.q) > 0:
+            let e = f.q[0]
+            let nm = sslcore.from_str(e.name)
+            let nl = 0 if len(nm) == 0 else ((len(nm) + 1 + 15) // 16) * 16
+            if used + 16 + nl > size:
+                break
+            let b = []
+            for i in range(16 + nl):
+                b.append(0)
+            put32(b, 0, e.wd)
+            put32(b, 4, e.mask)
+            put32(b, 8, e.cookie)
+            put32(b, 12, nl)
+            for i in range(len(nm)):
+                b[16 + i] = nm[i]
+            out.append(b)
+            used += 16 + nl
+            f.q = f.q.slice(1, len(f.q))
+        if used == 0:
+            return -EINVAL
+        let r = wr(g, buf, sslcore.concat(out))
+        return r if r < 0 else used
+    if len(f.q) == 0 and f.nonblock:
+        return -11
+    return block(check, -1, 0, () => [f])
 
 func sys_sched_prio(g, a):
     return 99 if a[0] == 1 or a[0] == 2 else 0
@@ -6346,7 +6540,7 @@ func setup():
     table[253] = sys_inotify_init
     table[294] = sys_inotify_init
     table[254] = sys_inotify_add_watch
-    table[255] = sys_zero
+    table[255] = sys_inotify_rm_watch
     table[319] = (g, a) => logged("memfd_create", g, a, sys_memfd_create(g, a))
     table[334] = sys_rseq
     table[161] = sys_eperm
