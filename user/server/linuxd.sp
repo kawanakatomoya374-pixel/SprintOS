@@ -2803,11 +2803,28 @@ func sys_execve(g, a):
     let path = cstr(g, a[0])
     if path == nil:
         return -EFAULT
-    let argv = string_vec(g, a[1])
-    let envp = string_vec(g, a[2])
+    return exec_path(g, abspath(g, path), a[1], a[2])
+
+# execveat(dirfd, path, argv, envp, flags): AT_EMPTY_PATH runs the file the descriptor refers to (fexecve)
+func sys_execveat(g, a):
+    let path = cstr(g, a[1])
+    if path == nil:
+        return -EFAULT
+    if path == "" and (a[4] & 0x1000) != 0:
+        let f = g.fds[i32(a[0])]
+        if f == nil or f.path == nil:
+            return -EBADF
+        return exec_path(g, f.path, a[2], a[3])
+    let p = at_path(g, a[0], path, (a[4] & 0x100) == 0)
+    if p == nil:
+        return -EBADF
+    return exec_path(g, p, a[2], a[3])
+
+func exec_path(g, p, argv_addr, envp_addr):
+    let argv = string_vec(g, argv_addr)
+    let envp = string_vec(g, envp_addr)
     if argv == nil or envp == nil:
         return -EFAULT
-    let p = abspath(g, path)
     let img = nil
     try:
         img = read_file(p)
@@ -6459,6 +6476,123 @@ func inotify_read(g, f, buf, size):
         return -11
     return block(check, -1, 0, () => [f])
 
+
+# ---- more of the everyday and the rarely needed calls ----
+func sys_rt_sigqueueinfo(g, a):
+    return sys_kill(g, [a[0], a[1], 0, 0, 0, 0])
+
+# futimesat(dirfd, path, struct timeval[2])
+func sys_futimesat(g, a):
+    let p = path_of_fd_or_path(g, a[0], a[1], 0)
+    if type(p) == "int":
+        return p
+    let now = now_us() // 1000000
+    let at = now
+    let mt = now
+    if a[2] != 0:
+        let tb = rd(g, a[2], 32)
+        if tb == nil:
+            return -EFAULT
+        at = u64(tb, 0)
+        mt = u64(tb, 16)
+    return do_utime(p, at, mt)
+
+func sys_syslog(g, a):
+    return 0                                     # the kernel log is empty here: reads return nothing, the size is 0
+
+func sys_personality(g, a):
+    return 0                                     # PER_LINUX
+
+# sched_getattr(pid, struct sched_attr *, size, flags): SCHED_OTHER, nice 0
+func sys_sched_getattr(g, a):
+    if a[1] == 0 or a[2] < 48:
+        return -EINVAL
+    let b = []
+    for i in range(48):
+        b.append(0)
+    put32(b, 0, 48)
+    return wr(g, a[1], sslcore.concat([b]))
+
+# process_vm_readv / process_vm_writev(pid, local iov, nl, remote iov, nr, flags): copy between this process and another guest
+func vm_copy(g, a, writing):
+    let t = guests[i32(a[0])]
+    if t == nil:
+        return -3
+    let li = 0
+    let ri = 0
+    let lo = 0
+    let ro = 0
+    let total = 0
+    while li < a[2] and ri < a[4]:
+        let lv = rd(g, a[1] + li * 16, 16)
+        let rv = rd(g, a[3] + ri * 16, 16)
+        if lv == nil or rv == nil:
+            return -EFAULT if total == 0 else total
+        let ln = u64(lv, 8) - lo
+        let rn = u64(rv, 8) - ro
+        let n = imin(ln, rn)
+        if n > 0:
+            let chunk = imin(n, 65536)
+            if writing:
+                let b = rd(g, u64(lv, 0) + lo, chunk)
+                if b == nil or wr(t, u64(rv, 0) + ro, b) < 0:
+                    return -EFAULT if total == 0 else total
+            else:
+                let b = rd(t, u64(rv, 0) + ro, chunk)
+                if b == nil or wr(g, u64(lv, 0) + lo, b) < 0:
+                    return -EFAULT if total == 0 else total
+            lo += chunk
+            ro += chunk
+            total += chunk
+            ln -= chunk
+            rn -= chunk
+        if ln <= 0:
+            li += 1
+            lo = 0
+        if rn <= 0:
+            ri += 1
+            ro = 0
+    return total
+
+func sys_process_vm_readv(g, a):
+    return vm_copy(g, a, false)
+
+func sys_process_vm_writev(g, a):
+    return vm_copy(g, a, true)
+
+# vmsplice(fd, iov, n, flags): a pipe's own end decides the direction
+func sys_vmsplice(g, a):
+    let f = g.fds[a[0]]
+    if f == nil or f.kind != "pipe":
+        return -EBADF
+    return sys_writev(g, [a[0], a[1], a[2], 0, 0, 0]) if f.end == "w" else sys_readv(g, [a[0], a[1], a[2], 0, 0, 0])
+
+# tee(fd_in, fd_out, len, flags): the data stays in the input pipe
+func sys_tee(g, a):
+    let fi = g.fds[a[0]]
+    let fo = g.fds[a[1]]
+    if fi == nil or fo == nil or fi.kind != "pipe" or fo.kind != "pipe" or fi.end != "r" or fo.end != "w":
+        return -EINVAL
+    let pi = fi.pipe
+    let po = fo.pipe
+    if pi.size == 0:
+        return 0 if pi.writers == 0 else -11
+    if po.readers == 0:
+        return -32
+    let want = imin(a[2], pi.size)
+    let got = 0
+    for chunk in pi.data:
+        if got >= want:
+            break
+        let n = imin(len(chunk), want - got)
+        po.data.append(chunk.slice(0, n))
+        po.size += n
+        got += n
+    po.seq = (po.seq ?? 0) + 1
+    touch(po)
+    pipe_wake(po)
+    return got
+
 func sys_sched_prio(g, a):
     return 99 if a[0] == 1 or a[0] == 2 else 0
 func sys_sched_prio_min(g, a):
@@ -6702,6 +6836,27 @@ func setup():
     table[277] = sys_noop_ok
     table[280] = sys_utimensat
     table[281] = sys_epoll_wait
+    table[129] = sys_rt_sigqueueinfo
+    table[122] = sys_zero              # setfsuid, setfsgid: the previous value is 0 (root)
+    table[123] = sys_zero
+    table[135] = sys_personality
+    table[103] = sys_syslog
+    table[187] = sys_noop_ok           # readahead
+    table[261] = sys_futimesat
+    table[272] = sys_eperm             # unshare, setns, mount, umount2, reboot, adjtimex, clock_adjtime: no namespaces, no mounts, no clock changes
+    table[308] = sys_eperm
+    table[165] = sys_eperm
+    table[166] = sys_eperm
+    table[169] = sys_eperm
+    table[159] = sys_eperm
+    table[305] = sys_eperm
+    table[314] = sys_noop_ok           # sched_setattr
+    table[315] = sys_sched_getattr
+    table[310] = sys_process_vm_readv
+    table[311] = sys_process_vm_writev
+    table[278] = sys_vmsplice
+    table[276] = sys_tee
+    table[322] = sys_execveat
     table[434] = sys_pidfd_open
     table[424] = sys_pidfd_send_signal
     table[437] = sys_openat2
