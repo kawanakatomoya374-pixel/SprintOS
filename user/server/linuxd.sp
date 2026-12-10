@@ -4295,15 +4295,126 @@ func sys_capget(g, a):
     wr(g, a[1], sslcore.concat([b]))
     return 0
 
-# extended attributes are not stored
-func sys_xattr_set(g, a):
-    return -95                         # ENOTSUP
+# ---- extended attributes: kept in memory per path (they do not survive a reboot and do not follow a rename) ----
+let xattrs = {}                        # path -> {name: bytes}
 
-func sys_xattr_get(g, a):
-    return -61                         # ENODATA
+# mode 0: path, 1: path without following a link, 2: a descriptor
+func xattr_path(g, mode, a):
+    let p = path_of_fd_or_path(g, a[0] if mode == 2 else AT_FDCWD, 0 if mode == 2 else a[0], 0x100 if mode == 1 else 0)
+    if type(p) == "int":
+        return p
+    try:
+        fs.stat(p)
+    catch e:
+        return -errno_of(e.kind)
+    return p
 
-func sys_xattr_list(g, a):
+func xattr_name(g, addr):
+    let n = cstr(g, addr)
+    if n == nil:
+        return -EFAULT
+    if n == "" or len(n) > 255:
+        return -ERANGE if n != "" else -EINVAL
+    if not (n.starts_with("user.") or n.starts_with("trusted.") or n.starts_with("security.") or n.starts_with("system.")):
+        return -95                     # ENOTSUP
+    return n
+
+func xattr_set(g, mode, a):
+    let p = xattr_path(g, mode, a)
+    if type(p) == "int":
+        return p
+    let n = xattr_name(g, a[1])
+    if type(n) == "int":
+        return n
+    if a[3] > 65536:
+        return -7                      # E2BIG
+    let v = rd(g, a[2], a[3]) if a[3] > 0 else []
+    if v == nil:
+        return -EFAULT
+    let m = xattrs[p]
+    if m == nil:
+        m = {}
+        xattrs[p] = m
+    let have = m[n] != nil
+    if (a[4] & 1) != 0 and have:       # XATTR_CREATE
+        return -EEXIST
+    if (a[4] & 2) != 0 and not have:   # XATTR_REPLACE
+        return -61
+    m[n] = v
     return 0
+
+func xattr_get(g, mode, a):
+    let p = xattr_path(g, mode, a)
+    if type(p) == "int":
+        return p
+    let n = xattr_name(g, a[1])
+    if type(n) == "int":
+        return -61 if n == -95 else n
+    let m = xattrs[p]
+    let v = m[n] if m != nil else nil
+    if v == nil:
+        return -61                     # ENODATA
+    if a[3] == 0:
+        return len(v)
+    if a[3] < len(v):
+        return -ERANGE
+    let r = wr(g, a[2], sslcore.concat([v]))
+    return r if r < 0 else len(v)
+
+func xattr_list(g, mode, a):
+    let p = xattr_path(g, mode, a)
+    if type(p) == "int":
+        return p
+    let out = []
+    let m = xattrs[p]
+    if m != nil:
+        for n in keys(m):
+            if m[n] == nil:
+                continue
+            for ch in sslcore.from_str(n):
+                out.append(ch)
+            out.append(0)
+    if a[2] == 0:
+        return len(out)
+    if a[2] < len(out):
+        return -ERANGE
+    if len(out) > 0:
+        let r = wr(g, a[1], sslcore.concat([out]))
+        if r < 0:
+            return r
+    return len(out)
+
+func xattr_remove(g, mode, a):
+    let p = xattr_path(g, mode, a)
+    if type(p) == "int":
+        return p
+    let n = xattr_name(g, a[1])
+    if type(n) == "int":
+        return -61 if n == -95 else n
+    let m = xattrs[p]
+    if m == nil or m[n] == nil:
+        return -61
+    m[n] = nil
+    return 0
+
+# NUMA: one node, one policy. The calls are accepted and report the default policy
+func sys_get_mempolicy(g, a):
+    if a[0] != 0:
+        wr(g, a[0], sslcore.concat([[0, 0, 0, 0]]))
+    return 0
+
+func sys_restart_syscall(g, a):
+    return -4                          # EINTR
+
+func sys_pkey_alloc(g, a):
+    return -28                         # ENOSPC: no protection keys
+
+func sys_pkey_mprotect(g, a):
+    return sys_mprotect(g, [a[0], a[1], a[2]])
+
+func sys_enotsup(g, a):
+    return -95
+
 
 func sys_membarrier(g, a):
     return 0
@@ -7097,7 +7208,7 @@ func sys_mq_open(g, a):
             msgsize = u64(at, 16)
             if maxmsg <= 0 or msgsize <= 0 or maxmsg > 65536 or msgsize > 16777216:
                 return -EINVAL
-        q = {msgs: [], maxmsg: maxmsg, msgsize: msgsize, ev: 0}
+        q = {msgs: [], maxmsg: maxmsg, msgsize: msgsize, ev: 0, notify: nil}
         mq_names[name] = q
     return g.alloc_fd({kind: "mq", q: q, nonblock: (oflag & 0o4000) != 0, name: name})
 
@@ -7144,7 +7255,13 @@ func sys_mq_timedsend(g, a):
         out.append([a[3], b])
         for k in range(i, len(q.msgs)):
             out.append(q.msgs[k])
+        let was_empty = len(q.msgs) == 0
         q.msgs = out
+        if was_empty and q.notify != nil:         # mq_notify: one signal when a message arrives in an empty queue
+            let nt = q.notify
+            q.notify = nil
+            if nt[1] > 0 and guests[nt[0].pid] != nil:
+                post_signal(nt[0], 0, nt[1], nil)
         touch(q)
         return 0
     if f.nonblock:
@@ -7181,6 +7298,27 @@ func sys_mq_timedreceive(g, a):
         let r = check()
         return -11 if r == nil else r
     return block(check, t, -110, () => [q])
+
+# mq_notify(mqd, const struct sigevent *): SIGEV_SIGNAL sends the signal, SIGEV_NONE only registers (SIGEV_THREAD is accepted without a callback)
+func sys_mq_notify(g, a):
+    let f = mq_of(g, a[0])
+    if f == nil:
+        return -EBADF
+    let q = f.q
+    if a[1] == 0:
+        if q.notify != nil and q.notify[0] == g:
+            q.notify = nil
+        return 0
+    let ev = rd(g, a[1], 64)
+    if ev == nil:
+        return -EFAULT
+    if q.notify != nil:
+        return -16                                # EBUSY
+    let how = u32(ev, 12)
+    if how > 2 and how != 4:
+        return -EINVAL
+    q.notify = [g, u32(ev, 8) if how == 0 else 0]
+    return 0
 
 # mq_getsetattr(mqd, const struct mq_attr *new, struct mq_attr *old): the flags (O_NONBLOCK) can change, the sizes cannot
 func sys_mq_getsetattr(g, a):
@@ -7645,6 +7783,7 @@ func setup():
     table[241] = sys_mq_unlink
     table[242] = sys_mq_timedsend
     table[243] = sys_mq_timedreceive
+    table[244] = sys_mq_notify
     table[245] = sys_mq_getsetattr
     table[425] = sys_io_uring_setup
     table[426] = sys_io_uring_enter
@@ -7701,12 +7840,23 @@ func setup():
     table[252] = sys_noop_ok
     table[306] = sys_noop_ok           # syncfs
     table[324] = sys_membarrier
-    for xn in [188, 189, 190]:
-        table[xn] = sys_xattr_set
-    for xn in [191, 192, 193, 197, 198, 199]:
-        table[xn] = sys_xattr_get
-    for xn in [194, 195, 196]:
-        table[xn] = sys_xattr_list
+    for md in [0, 1, 2]:
+        let m = md
+        table[188 + md] = (g, a) => xattr_set(g, m, a)
+        table[191 + md] = (g, a) => xattr_get(g, m, a)
+        table[194 + md] = (g, a) => xattr_list(g, m, a)
+        table[197 + md] = (g, a) => xattr_remove(g, m, a)
+    # what a container without privileges answers: refused (the rest is ENOSYS, see the dispatch default)
+    for n in [101, 153, 154, 155, 163, 167, 168, 172, 173, 175, 176, 179, 246, 298, 304, 313, 320]:
+        table[n] = sys_eperm          # ptrace, vhangup, pivot_root, acct, swapon/off, iopl/ioperm, modules, quotactl, kexec, perf_event_open, open_by_handle_at
+    for n in [237, 238, 256]:
+        table[n] = sys_zero           # mbind, set_mempolicy, migrate_pages
+    table[239] = sys_get_mempolicy
+    table[219] = sys_restart_syscall
+    table[303] = sys_enotsup           # name_to_handle_at
+    table[329] = sys_pkey_mprotect
+    table[330] = sys_pkey_alloc
+    table[331] = (g, a) => -EINVAL     # pkey_free
     table[282] = (g, a) => sys_signalfd4(g, [a[0], a[1], a[2], 0])
     table[289] = sys_signalfd4
     table[299] = sys_recvmmsg
