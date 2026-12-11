@@ -6327,10 +6327,20 @@ func sys_sendmsg(g, a):
         send_fds = nil
     return r
 
+# true when a receive on this local socket would find nothing and change nothing (so a non-blocking one can say EAGAIN without reading the program's message header)
+func sock_idle(f):
+    if f.conn != nil or f.type == 2 or f.state != "connected" or f.eof or f.shut_rd:
+        return false
+    if f.type == 5:
+        return len(f.pkts) == 0
+    return f.size == 0
+
 func sys_recvmsg(g, a):
     let f = sock_of(g, a[0])
     if f == nil:
         return -EBADF
+    if ((a[2] & 0x40) != 0 or f.nonblock) and sock_idle(f):
+        return -EAGAIN
     let tq0 = psys.ms()
     let mh = rd(g, a[1], 56)
     if mh == nil:
@@ -6402,11 +6412,11 @@ func sys_recvmsg(g, a):
                     fclose(o)
                 mflags = 8                                         # MSG_CTRUNC
         let cb = []
-        for i in range(8):
+        for i in range(12):
             cb.append(0)
         put64(cb, 0, ctl)
-        wr(g, a[1] + 40, sslcore.concat([cb]))                    # controllen
-        wr(g, a[1] + 48, sslcore.concat([[mflags, 0, 0, 0]]))     # flags
+        cb[8] = mflags
+        wr(g, a[1] + 40, sslcore.concat([cb]))                    # controllen and flags, one write
         prof_add(9013, psys.ms() - tq2)
         return len(r)
     let tq3 = psys.ms()
