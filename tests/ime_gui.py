@@ -23,6 +23,15 @@ while time.time() - t0 < wait:
 shot("before")
 for i in range(12): c("mouse_move -120 -120", 0.15)      # into the corner, then onto the Firefox page, and a click gives the window the keyboard
 for i in range(3): c("mouse_move 123 41", 0.15)       # onto the address bar
+if os.environ.get("MODE") == "stages":               # which input makes Firefox grey out? one kind of input at a time, a look every 30 s
+    def watch(tag, n=5):
+        for i in range(n):
+            time.sleep(30); shot("%s%d" % (tag, i))
+    c("mouse_button 1", 0.3); c("mouse_button 0", 0.5)
+    keys("ctrl-l"); keys("a"); keys("b"); keys("c")
+    for i in range(10):
+        time.sleep(15); shot("typed%d" % i)
+    q.kill(); print("done"); sys.exit(0)
 c("mouse_button 1", 0.3); c("mouse_button 0", 0.5); time.sleep(3); shot("clicked")
 keys("ctrl-l"); time.sleep(3)
 if os.environ.get("MODE") == "ascii":              # only plain text, then look for minutes

@@ -941,7 +941,10 @@ class XSink:
     let id = nil
     func feed(self, b):
         if settings.debug:
-            log("sp-xinput: " .. to_string(len(b)) .. " bytes")
+            let t = []
+            for c in b:
+                t.append(str.from_codepoint(c) if c >= 32 and c < 127 else " ")
+            log("sp-xinput: " .. t.join(""))
 
 class XView extends gui.Widget:
     let canvas = nil
