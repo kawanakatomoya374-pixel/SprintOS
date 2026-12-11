@@ -22,6 +22,8 @@ import sslcore
 import sys as lang
 import uinput
 import mediaui
+import ime
+import str
 
 func log(s):
     print("[guid] " .. s)
@@ -948,14 +950,22 @@ class XView extends gui.Widget:
     let ly = -1
     let sw = 0
     let sh = 0
+    let im = nil                       # the Japanese input method (Ctrl+Space or Alt+` turns it on and off)
+    let skip_space = false             # the Space key that the input method took arrives once more as text
     override func init(self, w, h, send):
         super(0, 0, w, h)
         self.focusable = true
         self.send = send
+        self.im = ime.Ime()
     override func draw_self(self, c, ax, ay):
         c.fill_rect(ax, ay, self.w, self.h, 0x000000)
         if self.canvas != nil:
             c.blit(self.canvas, ax, ay)
+        if self.im.on:
+            let pe = self.im.preedit()
+            let label = "あ" if not self.im.katakana else "ア"
+            c.fill_rect(ax, ay + self.h - 18, self.w, 18, 0x20304a)
+            c.text(ax + 6, ay + self.h - 15, label .. " " .. pe, 0xffffff)
     func inside(self, x, y):
         return self.canvas != nil and x >= 0 and y >= 0 and x < self.sw and y < self.sh
     func move_to(self, x, y):
@@ -992,11 +1002,39 @@ class XView extends gui.Widget:
         self.send("k " .. to_string(sym) .. " 0")
         for m in mods:
             self.send("k " .. to_string(m) .. " 0")
-    override func on_text(self, s):
+    # text from the input method (or the keyboard) into the X program: ASCII as key taps, anything else as a Unicode character
+    func put_text(self, s):
         for cp in s.codepoints():
             if cp >= 32 and cp < 127:
                 self.tap(cp, [])
+            elif cp >= 128:
+                self.send("t " .. to_string(cp))
+    override func on_text(self, s):
+        if self.skip_space and s == " ":
+            self.skip_space = false
+            return nil
+        self.skip_space = false
+        for ch in s.codepoints():
+            let one = str.from_codepoint(ch)
+            let r = self.im.text(one) if self.im.on else nil
+            if r == nil:
+                if ch >= 32 and ch < 127:
+                    self.tap(ch, [])
+            else:
+                self.put_text(r)
     override func on_key(self, k):
+        if k == "Ctrl+Space" or k == "Alt+`":
+            self.put_text(self.im.commit())
+            self.im.on = not self.im.on
+            return nil
+        if self.im.on and not self.im.empty():
+            let r = self.im.key(k)
+            if r != nil:
+                self.put_text(r)
+                if k == "Space":
+                    self.skip_space = true
+                if k == "Space" or k == "Enter" or k == "Backspace" or k == "Escape" or k == "Tab":
+                    return nil
         let mods = []
         let base = k
         let more = true
@@ -1043,6 +1081,8 @@ func open_xdisplay(ic = nil):
     let p = place()
     let helper = {n: -1, queue: [], term: XSink(), frame: nil, last: "", sink: true}
     func xsend(line):
+        if settings.debug and not line.starts_with("m "):
+            log("xsend " .. line)
         let hx = hex_of(line .. "\n")
         if helper.n < 0:
             helper.queue.append(hx)
@@ -1903,7 +1943,12 @@ while desk.running:
     for ev in evs:
         if ev.type == "mouse_move":
             moved = true
-        desk.dispatch(ev)
+        if ev.type == "modkey":
+            continue                       # (a modifier changed: only the second pointer cares; the window system has no event for it)
+        try:
+            desk.dispatch(ev)
+        catch e:
+            log("event " .. to_string(ev.type) .. " failed: " .. to_string(e.message))
     evs = []
     desk.pump()
     let now = psys.ms()
