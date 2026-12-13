@@ -178,6 +178,7 @@ shell.install("dput", hw_dput)
 # ---- settings read before the desktop exists: the UI scale decides its size ------------------------------------------------------
 # The settings are one JSON object kept on the disk (/etc/sprintos.json, through fsd); a missing or broken file leaves the defaults.
 const SETTINGS_PATH = "/etc/sprintos.json"
+const SKK_DICT_PATH = "/usr/share/skk/SKK-JISYO.L"     # a big SKK dictionary in UTF-8 (optional; the built-in few hundred words work without it)
 const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c], ["Forest", 0x10331f, 0x4f9d5d], ["Graphite", 0x20232a, 0x4a5060]]
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
@@ -954,6 +955,9 @@ class XView extends gui.Widget:
     let sw = 0
     let sh = 0
     let im = nil                       # the Japanese input method (Ctrl+Space or Alt+` turns it on and off)
+    let dict_size = 0                  # bytes of the big dictionary still to come (0: none)
+    let dict_off = 0
+    let dict_tried = false             # the big dictionary is read once, when the input method is first turned on
     let skip_space = false             # the Space key that the input method took arrives once more as text
     override func init(self, w, h, send):
         super(0, 0, w, h)
@@ -967,6 +971,8 @@ class XView extends gui.Widget:
         if self.im.on:
             let pe = self.im.preedit()
             let label = "あ" if not self.im.katakana else "ア"
+            if self.dict_size > 0:
+                label = label .. " 辞書 " .. to_string(self.dict_off * 100 // self.dict_size) .. "%"
             c.fill_rect(ax, ay + self.h - 18, self.w, 18, 0x20304a)
             c.text(ax + 6, ay + self.h - 15, label .. " " .. pe, 0xffffff)
     func inside(self, x, y):
@@ -980,8 +986,48 @@ class XView extends gui.Widget:
             self.send("m " .. to_string(x) .. " " .. to_string(y))
     # the pointer moves without a button: the widget has no hook for it, so each frame looks where the pointer is
     override func on_tick(self, ms):
+        if self.im.loading():
+            self.im.load_step(100)             # a slice per frame: the desktop keeps running while the dictionary loads
+            if not self.im.loading() and self.dict_size > 0:
+                self.dict_next()
         if self.app != nil:
             self.move_to(self.app.mx - self.abs_x(), self.app.my - self.abs_y())
+    func load_dict(self):
+        if self.dict_tried:
+            return nil
+        self.dict_tried = true
+        try:
+            self.dict_size = disk_conn().stat(SKK_DICT_PATH).size
+            self.dict_off = 0
+            log("ime: loading " .. SKK_DICT_PATH .. " (" .. to_string(self.dict_size) .. " bytes)")
+            self.dict_next()
+        catch e:
+            self.dict_size = 0
+            log("ime: no big dictionary (" .. e.message .. ")")
+    # the next piece of the dictionary file, cut at its last newline (a read of the whole file would split a Japanese character at a chunk border)
+    func dict_next(self):
+        let n = self.dict_size - self.dict_off
+        if n <= 0:
+            self.dict_size = 0
+            log("ime: dictionary loaded, " .. to_string(len(self.im.dict)) .. " readings")
+            return nil
+        if n > 65536:
+            n = 65536
+        try:
+            let b = disk_conn().read_bytes(SKK_DICT_PATH, self.dict_off, n)
+            let end = len(b)
+            if self.dict_off + n < self.dict_size:
+                let e = len(b) - 1
+                while e >= 0 and b[e] != 10:
+                    e = e - 1
+                if e >= 0:
+                    end = e + 1
+            self.im.load_start(str.from_bytes(b.slice(0, end)))
+            self.dict_off = self.dict_off + end
+        catch e:
+            self.dict_size = 0
+            self.im.lines = nil
+            log("ime: dictionary stopped (" .. e.message .. ")")
     override func on_mouse_down(self, px, py, button):
         self.pressed = true
         self.move_to(px - self.abs_x(), py - self.abs_y())
@@ -1029,6 +1075,8 @@ class XView extends gui.Widget:
         if k == "Ctrl+Space" or k == "Alt+`":
             self.put_text(self.im.commit())
             self.im.on = not self.im.on
+            if self.im.on:
+                self.load_dict()
             return nil
         if self.im.on and not self.im.empty():
             let r = self.im.key(k)

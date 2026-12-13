@@ -42,8 +42,8 @@ if os.environ.get("MODE") == "ascii":              # only plain text, then look 
     q.kill(); print("done"); sys.exit(0)
 keys("x"); time.sleep(10); shot("ascii")      # plain text first: it must reach the address bar with the input method off
 keys("ctrl-spc") if False else c("sendkey ctrl-spc", 1.0)
-time.sleep(5); shot("ime_on")
-for ch in "nihongo": keys(ch)
+time.sleep(int(os.environ.get("DICT_WAIT", "5"))); shot("ime_on")   # DICT_WAIT: seconds for the big dictionary to load (minutes under TCG)
+for ch in os.environ.get("WORD", "nihongo"): keys(ch)
 time.sleep(8); shot("preedit")
 keys("spc"); time.sleep(8); shot("converted")
 keys("ret"); time.sleep(45); shot("committed")
