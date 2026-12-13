@@ -34,6 +34,7 @@ if os.environ.get("MODE") == "stages":               # which input makes Firefox
     q.kill(); print("done"); sys.exit(0)
 c("mouse_button 1", 0.3); c("mouse_button 0", 0.5); time.sleep(3); shot("clicked")
 keys("ctrl-l"); time.sleep(3)
+c("mouse_move 0 250", 0.5)                          # park the pointer on the page: a tab tooltip would hide the address bar text
 if os.environ.get("MODE") == "ascii":              # only plain text, then look for minutes
     for ch in "hello": keys(ch)
     for i in range(1, 8):
