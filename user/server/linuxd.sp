@@ -1562,7 +1562,7 @@ func dri_release(f):
     if f.ctx != 0:
         for h in keys(f.bos):
             let bo = f.bos[h]
-            if bo != nil:
+            if bo != nil and bo["shared"] != true:
                 gpu_call("gfree\t" .. to_string(f.ctx) .. "\t" .. to_string(bo.res))
         gpu_call("gctx_free\t" .. to_string(f.ctx))
         f.ctx = 0
@@ -1631,11 +1631,34 @@ func dri_ioctl(g, f, a):
         if bo == nil:
             return -ENOENT
         f.bos[h] = nil
-        if f.ctx != 0:
+        if f.ctx != 0 and bo["shared"] != true:
             gpu_call("gfree\t" .. to_string(f.ctx) .. "\t" .. to_string(bo.res))
         return 0
     if nr == 0x1e or nr == 0x11 or nr == 0x12:      # GET_MAGIC, AUTH_MAGIC, ... : a render node has no master
         return 0
+    if nr == 0x2d:                                  # PRIME_HANDLE_TO_FD {handle, flags, fd}: a descriptor for the buffer (it can travel in SCM_RIGHTS; mmap() on it shows the same pages)
+        let b = rd(g, arg, 12)
+        let bo = f.bos[u32(b, 0)]
+        if bo == nil:
+            return -ENOENT
+        bo["shared"] = true
+        let fd = g.alloc_fd({kind: "dmabuf", bo: bo})
+        let o = copy_bytes(b, 12)
+        put32(o, 8, fd)
+        let r = wr(g, arg, sslcore.concat([o]))
+        return r if r < 0 else 0
+    if nr == 0x2e:                                  # PRIME_FD_TO_HANDLE {handle, flags, fd}
+        let b = rd(g, arg, 12)
+        let d = g.fds[u32(b, 8)]
+        if d == nil or d.kind != "dmabuf":
+            return -EBADF
+        let h = f.next_h
+        f.next_h += 1
+        f.bos[h] = d.bo
+        let o = copy_bytes(b, 12)
+        put32(o, 0, h)
+        let r = wr(g, arg, sslcore.concat([o]))
+        return r if r < 0 else 0
     return -ENOTTY
 
 # DRM_COMMAND_BASE + n (include/uapi/drm/virtgpu_drm.h)
@@ -1852,6 +1875,15 @@ func sys_mmap(g, a):
                 return -ENOMEM
             lazy_remove(g, addr, addr + n)
             vm_add(g, addr, addr + n, prot & 7, "/dev/dri/renderD128")
+            return addr
+        if f != nil and f.kind == "dmabuf":
+            if n > f.bo.bytes or (off & 4095) != 0:
+                return -EINVAL
+            lx.unmap(g.pid, addr, n)
+            if lx.shm_attach(g.pid, addr, f.bo.seg, 0, n // 4096) < 0:
+                return -ENOMEM
+            lazy_remove(g, addr, addr + n)
+            vm_add(g, addr, addr + n, prot & 7, "/dmabuf")
             return addr
         if f != nil and f.kind == "uring":
             return uring_map(g, f, addr, n, off, prot)
