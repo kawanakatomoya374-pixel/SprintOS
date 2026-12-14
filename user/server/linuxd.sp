@@ -7654,11 +7654,21 @@ func sys_sched_prio(g, a):
 func sys_sched_prio_min(g, a):
     return 1 if a[0] == 1 or a[0] == 2 else 0
 
-# mincore: every page the program has mapped counts as resident (as C-OS answers)
+# mincore: every page the program has mapped counts as resident (as C-OS answers); a range that is not entirely mapped is ENOMEM, an address that is not
+# page aligned EINVAL (Mesa's EGL tests whether a pointer is readable with mincore: it must see the unmapped address 3 as unmapped)
 func sys_mincore(g, a):
+    if (a[0] & 4095) != 0:
+        return -EINVAL
     let n = (a[1] + 4095) // 4096
     if n <= 0:
         return 0
+    let p = a[0]
+    let stop = a[0] + n * 4096
+    while p < stop:
+        let r = vm_find(g, p)
+        if r == nil or r[1] <= p:
+            return -ENOMEM
+        p = r[1]
     let ones = []
     for i in range(n):
         ones.append(1)
