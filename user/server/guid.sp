@@ -987,7 +987,7 @@ class XView extends gui.Widget:
     # the pointer moves without a button: the widget has no hook for it, so each frame looks where the pointer is
     override func on_tick(self, ms):
         if self.im.loading():
-            self.im.load_step(100)             # a slice per frame: the desktop keeps running while the dictionary loads
+            self.im.load_step(300)             # a slice per frame: the desktop keeps running while the dictionary loads
             if not self.im.loading() and self.dict_size > 0:
                 self.dict_next()
         if self.app != nil:
@@ -1009,7 +1009,7 @@ class XView extends gui.Widget:
         let n = self.dict_size - self.dict_off
         if n <= 0:
             self.dict_size = 0
-            log("ime: dictionary loaded, " .. to_string(len(self.im.dict)) .. " readings")
+            log("ime: dictionary loaded, " .. to_string(self.im.size()) .. " readings")
             return nil
         if n > 65536:
             n = 65536
