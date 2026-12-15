@@ -134,6 +134,22 @@ void cpu_enable_wp(void) {
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | (1ull << 16)) : "memory");
 }
 
+/* AVX: when the CPU has XSAVE and AVX (and the OS may enable them: x87, SSE and AVX state in XCR0), turn on CR4.OSXSAVE and XCR0 on this CPU; g_xsave then makes the
+ * trap and return code keep the whole state (the YMM upper halves) of each thread with XSAVE/XRSTOR instead of FXSAVE/FXRSTOR. Every CPU does this for itself. */
+extern volatile uint32_t g_xsave;
+static void cpu_init_avx(void) {
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (!((c >> 26) & 1) || !((c >> 28) & 1)) return;                 /* XSAVE and AVX */
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0xD), "c"(0));
+    if ((a & 7) != 7) return;                                         /* the CPU supports x87, SSE and AVX state */
+    uint64_t cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 | (1ull << 18)) : "memory");   /* OSXSAVE */
+    __asm__ volatile("xsetbv" : : "a"(7u), "d"(0u), "c"(0u));
+    __atomic_store_n(&g_xsave, 1, __ATOMIC_SEQ_CST);
+}
+
 /* make this CPU ready: its GDT/TSS/IDT, GS base (per-CPU block) and the SYSCALL MSRs */
 void cpu_init(int id) {
     static int built;
@@ -174,6 +190,7 @@ void cpu_init(int id) {
     wrmsr_(0xC0000081, ((uint64_t)SEL_KCODE << 32) | ((uint64_t)0x10 << 48));
     wrmsr_(0xC0000082, (uint64_t)(uintptr_t)syscall_entry);
     wrmsr_(0xC0000084, 0x200 | 0x100 | 0x400);   /* SFMASK: clear IF, TF, DF on entry */
+    cpu_init_avx();
 }
 
 /* record the kernel's FS base (libc's thread pointer) once libc has set it up; every CPU restores it on a trap */

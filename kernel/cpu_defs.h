@@ -41,8 +41,9 @@
 #define CTX_GSB 200 /* the program's GS base (arch_prctl ARCH_SET_GS): kept in IA32_KERNEL_GS_BASE while it runs */
 #define CTX_CR3 192
 #define CTX_LXF 208 /* 1: the Linux server's context (it may use the memory-copy calls without the scheduler) */
-#define CTX_FX 256 /* 512-byte FXSAVE area, 16-byte aligned */
-#define CTX_SIZE 768
+#define CTX_FX 256 /* the thread's FPU/SSE/AVX state: with AVX an XSAVE area (512-byte legacy part = the FXSAVE image, 64-byte header at +512, YMM upper halves at +576: 832 bytes, 64-byte aligned), otherwise an FXSAVE image */
+#define CTX_XSTATE_BV (CTX_FX + 512) /* the header's XSTATE_BV: which parts of the area hold state (bit 0 x87, bit 1 SSE, bit 2 AVX) */
+#define CTX_SIZE 1152
 
 #define SEL_KCODE 0x08
 #define SEL_KDATA 0x10

@@ -533,6 +533,7 @@ func lx_syscall(p, nr):
                 return true
             hw.poke64(q.ctx + kproc.CTX_FX + 8 * i, v)
         hw.poke32(q.ctx + kproc.CTX_FX + 24, hw.peek32(q.ctx + kproc.CTX_FX + 24) & 0xFFBF)    # MXCSR: reserved bits off
+        hw.poke64(q.ctx + kproc.CTX_FX + 512, hw.peek64(q.ctx + kproc.CTX_FX + 512) | 3)       # (with XSAVE the x87/SSE image must be marked as holding state)
         set_ret(p, 0)
         return true
     if nr == 1057:   # lx_sigpend(pid, on): report the program at its next timer tick (so a signal can be delivered to code that makes no system calls)

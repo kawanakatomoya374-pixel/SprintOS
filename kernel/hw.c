@@ -331,8 +331,11 @@ static SpStatus h_ctx_new(SpVM *vm, int argc, const SpValue *argv, SpValue *ret)
     (void)argc;
     (void)argv;
     (void)vm;
-    void *p = aligned_alloc(64, CTX_SIZE);
-    if (!p) return sp_throw(vm, "MemoryError", "hw.ctx_new: out of memory");
+    /* 64-byte alignment by hand (XSAVE needs it); the raw malloc pointer is kept just below the context */
+    char *raw = malloc(CTX_SIZE + 64 + 8);
+    if (!raw) return sp_throw(vm, "MemoryError", "hw.ctx_new: out of memory");
+    char *p = (char *)(((uintptr_t)raw + 8 + 63) & ~(uintptr_t)63);
+    ((char **)p)[-1] = raw;
     memset(p, 0, CTX_SIZE);
     *ret = sp_int((int64_t)(uintptr_t)p);
     return SP_OK;
@@ -340,7 +343,7 @@ static SpStatus h_ctx_new(SpVM *vm, int argc, const SpValue *argv, SpValue *ret)
 static SpStatus h_ctx_free(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
     ARG_INT(0, a);
-    free((void *)(uintptr_t)a);
+    if (a) free(((char **)(uintptr_t)a)[-1]);
     *ret = sp_nil();
     return SP_OK;
 }

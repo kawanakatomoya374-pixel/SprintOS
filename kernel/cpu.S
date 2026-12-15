@@ -6,6 +6,11 @@
 
     .section .text
 
+    .global g_xsave
+    .section .data
+g_xsave: .long 0                        /* 1 once cpu_init found XSAVE + AVX and enabled them */
+    .section .text
+
 /* int enter_user(Ctx *ctx): run the thread until its next trap; returns the vector (256 = SYSCALL) */
     .global enter_user
 enter_user:
@@ -30,8 +35,14 @@ enter_user:
     movl CTX_GSB(%rdi), %eax
     movl CTX_GSB+4(%rdi), %edx
     wrmsr
-    fxrstor CTX_FX(%rdi)
-    pushq CTX_SS(%rdi)
+    cmpl $0, g_xsave(%rip)              /* AVX on this machine (cpu_init_avx): restore all the state, the YMM upper halves too */
+    je 7f
+    movl $7, %eax                       /* XCR0 mask: x87 | SSE | AVX */
+    xorl %edx, %edx
+    xrstor CTX_FX(%rdi)
+    jmp 8f
+7:  fxrstor CTX_FX(%rdi)
+8:  pushq CTX_SS(%rdi)
     pushq CTX_RSP(%rdi)
     pushq CTX_RFLAGS(%rdi)
     pushq CTX_CS(%rdi)
@@ -89,8 +100,17 @@ save_user:
     popq CTX_SS(%rax)
     movq %cr2, %rdx
     movq %rdx, CTX_CR2(%rax)
-    fxsave CTX_FX(%rax)
-    movq %rax, %rsi                     /* the program's GS base waits in KERNEL_GS_BASE after the swapgs: keep it with the context */
+    cmpl $0, g_xsave(%rip)
+    je 7f
+    movq %rax, %rsi                     /* (rsi and rdx are saved in the context already) */
+    movl $7, %eax
+    xorl %edx, %edx
+    xsave CTX_FX(%rsi)
+    vzeroupper                          /* the kernel's own SSE code must not run with dirty upper halves */
+    movq %rsi, %rax
+    jmp 8f
+7:  fxsave CTX_FX(%rax)
+8:  movq %rax, %rsi                     /* the program's GS base waits in KERNEL_GS_BASE after the swapgs: keep it with the context */
     movl $0xC0000102, %ecx
     rdmsr
     movl %eax, CTX_GSB(%rsi)

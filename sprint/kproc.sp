@@ -367,8 +367,7 @@ export func setup_user(p, rip, sp):
     k.pid_set_cr3(p.pid, p.space.pml4)
     hw.poke16(p.ctx + CTX_FX, 0x37F)
     hw.poke32(p.ctx + CTX_FX + 24, 0x1F80)
-
-# a thread: a new process that shares src's memory; registers are copied (the thread sees 0 in rax and starts on stack sp)
+    hw.poke64(p.ctx + CTX_FX + 512, 3)         # XSAVE header, XSTATE_BV: x87 and SSE hold state (the image above); the AVX upper halves start at zero: a new process that shares src's memory; registers are copied (the thread sees 0 in rax and starts on stack sp)
 export func clone_thread(src, pid, sp):
     let owner = src.owner()
     let c = Process(pid, src.name)
@@ -378,7 +377,7 @@ export func clone_thread(src, pid, sp):
     owner.live += 1
     c.parent = src.pid
     c.handler = src.handler
-    hw.memcpy(c.ctx, src.ctx, 768)
+    hw.memcpy(c.ctx, src.ctx, 1152)
     k.pid_set_cr3(c.pid, c.space.pml4)
     hw.poke64(c.ctx + CTX_RAX, 0)
     if sp != 0:
@@ -419,7 +418,7 @@ export func fork(src, pid):
             a += 4096
     for e in o.shm:                       # attached shared segments are inherited
         shm.attach_at(c, e[1], e[0], e[3] if len(e) > 3 else 0, e[2] if len(e) > 2 else -1)
-    hw.memcpy(c.ctx, src.ctx, 768)
+    hw.memcpy(c.ctx, src.ctx, 1152)
     hw.poke64(c.ctx + CTX_CR3, c.space.pml4)
     k.pid_set_cr3(c.pid, c.space.pml4)
     return c
@@ -471,4 +470,5 @@ export func spawn(pid, name, src, n, argv):
     k.pid_set_cr3(p.pid, p.space.pml4)
     hw.poke16(p.ctx + CTX_FX, 0x37F)
     hw.poke32(p.ctx + CTX_FX + 24, 0x1F80)
+    hw.poke64(p.ctx + CTX_FX + 512, 3)
     return p
