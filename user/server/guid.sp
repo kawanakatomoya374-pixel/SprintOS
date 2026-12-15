@@ -1528,6 +1528,18 @@ const TITLES = {"Minecraft": ["Game"], "Images": ["Image viewer"], "Audio": ["Au
 for item in [["Terminal", open_terminal], ["Notes", open_notes], ["Files", open_files], ["System", open_monitor], ["Paint", open_paint], ["Calendar", open_calendar], ["Calculator", open_calculator], ["Images", w => media_ui.open_image(w)], ["Audio", w => media_ui.open_audio(w)], ["Video", w => media_ui.open_video(w)],
              ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings]]:
     desk.add_app(item[0], program(item[0], item[1]), TITLES[item[0]] if item[0] in TITLES else nil)
+
+func icon_opener(label):
+    return ic => launch(label)
+
+# Windows-style desktop: the programs as icons down the left edge (double click starts one)
+let icon_i = 0
+for item in ["Terminal", "Files", "Notes", "Paint", "Calculator", "Calendar", "Settings", "System", "Explorer", "Images", "Audio", "Video"]:
+    let per = (desk.height - 38) // 56
+    if per < 1:
+        per = 1
+    desk.add_icon(item, 8 + (icon_i // per) * 70, 8 + (icon_i % per) * 56, icon_opener(item))
+    icon_i += 1
 apply_settings()
 
 ipc.register("gui")
