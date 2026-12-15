@@ -634,7 +634,7 @@ func lx_fast(p, nr):
     let a0 = hw.peek64(p.ctx + kproc.CTX_RDI)
     let a1 = hw.peek64(p.ctx + kproc.CTX_RSI)
     if nr == 228:                      # clock_gettime(clock, &ts): every clock counts from boot
-        if a1 == 0:
+        if a1 == 0 or a0 == 0 or a0 == 5:   # CLOCK_REALTIME is wall-clock time: the server adds the RTC
             return false
         if not lx_writable(p, a1, 16):
             return false
@@ -642,7 +642,9 @@ func lx_fast(p, nr):
         p.space.write64(a1 + 8, (us % 1000000) * 1000)
         set_ret(p, 0)
         return true
-    if nr == 96:                       # gettimeofday(&tv, &tz)
+    if nr == 96:                       # gettimeofday: wall clock, the server answers
+        return false
+    if nr == 99999:
         if a0 == 0 or not lx_writable(p, a0, 16):
             return false
         if a1 != 0:
@@ -651,7 +653,9 @@ func lx_fast(p, nr):
         p.space.write64(a0 + 8, us % 1000000)
         set_ret(p, 0)
         return true
-    if nr == 201:                      # time(&t)
+    if nr == 201:                      # time(&t): wall clock, the server answers
+        return false
+    if nr == 99998:
         if a0 != 0:
             if not lx_writable(p, a0, 8):
                 return false

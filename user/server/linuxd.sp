@@ -3211,8 +3211,29 @@ func sys_getuid(g, a):
 func now_us():
     return psys.ms() * 1000
 
+# wall-clock time (CLOCK_REALTIME, gettimeofday, time): the RTC read once, then the monotonic clock carries it on
+let rt_off = nil
+func rtc_epoch():
+    let t = urtc.now()
+    let y = t[0]
+    let m = t[1]
+    if m <= 2:
+        y -= 1
+    let era = y // 400
+    let yoe = y - era * 400
+    let mp = m - 3 if m > 2 else m + 9
+    let doy = (153 * mp + 2) // 5 + t[2] - 1
+    let doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    let days = era * 146097 + doe - 719468
+    return days * 86400 + t[3] * 3600 + t[4] * 60 + t[5]
+
+func realtime_us():
+    if rt_off == nil:
+        rt_off = rtc_epoch() * 1000000 - now_us()
+    return now_us() + rt_off
+
 func sys_clock_gettime(g, a):
-    let us = now_us()
+    let us = realtime_us() if a[0] == 0 or a[0] == 5 else now_us()
     let b = []
     for i in range(16):
         b.append(0)
@@ -3221,7 +3242,7 @@ func sys_clock_gettime(g, a):
     return wr(g, a[1], sslcore.concat([b]))
 
 func sys_gettimeofday(g, a):
-    let us = now_us()
+    let us = realtime_us()
     let b = []
     for i in range(16):
         b.append(0)
@@ -3243,7 +3264,7 @@ func sys_clock_nanosleep(g, a):
         return -EFAULT
     let ms = u64(ts, 0) * 1000 + u64(ts, 8) // 1000000
     if (a[1] & 1) != 0:           # TIMER_ABSTIME
-        ms = imax(0, ms - psys.ms())
+        ms = imax(0, ms - (realtime_us() // 1000 if (a[0] == 0 or a[0] == 5) else psys.ms()))
     return sleep_for(g, ms, a[3] if (a[1] & 1) == 0 else 0)
 
 func sys_getrandom(g, a):
@@ -3757,7 +3778,7 @@ func sys_timer_create(g, a):
         return -EINVAL
     let id = (ptseq[g.pid] ?? 0) + 1
     ptseq[g.pid] = id
-    ptimers[to_string(g.pid) .. ":" .. to_string(id)] = {pid: g.pid, id: id, deadline: 0, interval: 0, signo: signo, tid: tid, overrun: 0}
+    ptimers[to_string(g.pid) .. ":" .. to_string(id)] = {pid: g.pid, id: id, deadline: 0, interval: 0, signo: signo, tid: tid, overrun: 0, rt: a[0] == 0 or a[0] == 5}
     let b = []
     for i in range(4):
         b.append(0)
@@ -3792,7 +3813,7 @@ func sys_timer_settime(g, a):
     let interval = u64(nv, 0) * 1000 + u64(nv, 8) // 1000000
     let first = u64(nv, 16) * 1000 + u64(nv, 24) // 1000000
     if (a[1] & 1) != 0 and (u64(nv, 16) != 0 or u64(nv, 24) != 0):
-        first = first - psys.ms()                      # TIMER_ABSTIME: the value is a point in time
+        first = first - (realtime_us() // 1000 if t.rt else psys.ms())   # TIMER_ABSTIME: the value is a point in time
         if first < 1:
             first = 1
     if u64(nv, 16) == 0 and u64(nv, 24) == 0:
@@ -4185,7 +4206,7 @@ func sys_getrlimit(g, a):
     return sys_prlimit64(g, [0, a[0], 0, a[1]])
 
 func sys_time(g, a):
-    let t = now_us() // 1000000
+    let t = realtime_us() // 1000000
     if a[0] != 0:
         let b = []
         for i in range(8):
@@ -7452,7 +7473,7 @@ func abs_ms(g, addr):
     if ts == nil:
         return nil
     let at = u64(ts, 0) * 1000 + u64(ts, 8) // 1000000
-    let d = at - now_us() // 1000
+    let d = at - realtime_us() // 1000
     return d if d > 0 else 0
 
 # mq_open(name, oflag, mode, struct mq_attr *)

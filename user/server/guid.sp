@@ -1207,6 +1207,16 @@ func xdisplay_message(q):
 # guid writes the keyboard and mouse events into a ring (64-bit fields: 0 magic, 8 width, 16 height, 24 flags (1 mouse captured, 2 closed by the program, 4 closed by the user), 32 frame counter, 40 events written, 48 events read; events of
 # four fields from 64: 1 key (scan code | extended << 8, down), 2 relative mouse (dx, dy), 3 button (0 left, 1 right, 2 middle; down), 4 wheel, 5 character, 6 pointer position)
 const GLW_PIX = 16384
+const GLW_TITLE = 12288            # the window's title: a NUL-terminated string (up to 100 bytes) in the shared file
+
+func glw_title(va):
+    let b = ipc.shm_bytes(va, GLW_TITLE, 100)
+    let n = 0
+    while n < len(b) and b[n] != 0:
+        n += 1
+    if n == 0:
+        return ""
+    return sslcore.to_text(b.slice(0, n))
 
 class GLView extends gui.Widget:
     let seg = nil
@@ -1222,6 +1232,7 @@ class GLView extends gui.Widget:
     let res = 0
     let placed = nil
     let flip = false
+    let title_seen = ""
     override func init(self, seg):
         super(0, 0, 640, 360)
         self.seg = seg
@@ -1277,6 +1288,11 @@ class GLView extends gui.Widget:
                 self.frame.h = h + 34
                 self.frame.relayout()
                 desk.redraw()
+        let tt = glw_title(va)
+        if tt != "" and tt != self.title_seen and self.frame != nil:
+            self.title_seen = tt
+            self.frame.title = tt
+            desk.redraw()
         let flags = ipc.shm_get(va, 24)
         if flags & 2 != 0 and self.alive:
             self.alive = false

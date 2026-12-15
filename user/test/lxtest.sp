@@ -50,6 +50,7 @@ run("/bin/sp-cosrun", ["sp-cosrun", "/bin/ctest.c-os"], ["HOME=/root"])
 run("/bin/sp-cosrun", ["sp-cosrun", "/bin/advtest.c-os"], ["HOME=/root"])
 run("/bin/sp-cosrun", ["sp-cosrun", "/bin/dtneeded.c-os"], ["HOME=/root"])
 run("/bin/sp-cosrun", ["sp-cosrun", "/bin/guitest.c-os"], ["HOME=/root", "GUITEST_AUTO=1"])
+run("/bin/sp-cosrun", ["sp-cosrun", "/bin/systest.c-os"], ["HOME=/root"])
 # real programs from the host's distribution (dash, coreutils, sed ...): a shell script with pipes and subshells
 run("/usr/bin/dash", ["dash", "/lx/script.sh"], ["PATH=/usr/bin", "HOME=/root"])
 # a program on a pseudo terminal, the way a terminal window runs one: dash -i, typed at through the master. The echo of what is typed also comes back, so the
