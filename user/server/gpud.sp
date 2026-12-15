@@ -184,7 +184,10 @@ while running:
                 next_ctx += 1
                 ipc.send(src, "ok\t" .. to_string(next_ctx) if gpu.ctx_create(next_ctx, "linux") else "err\tEIO\tcontext")
         elif op == "gctx_free":
-            ipc.send(src, "ok")
+            # (it used to answer without doing anything: every Linux program that used the GPU left its context behind on the host, and after about 160 of them new
+            # contexts failed and Mesa crashed in the next program)
+            let okd = gpu.ctx_destroy(to_int(q[1]))
+            ipc.send(src, "ok" if okd else "err\tEIO\tcontext destroy")
         elif op == "gres":
             # gres ctx target format bind width height depth array last_level nsamples flags bytes -> ok<TAB>resource id<TAB>segment<TAB>bytes (the segment is the memory behind the resource)
             let ctx = to_int(q[1])
@@ -208,6 +211,9 @@ while running:
             let res = to_int(q[2])
             gpu.ctx_detach(to_int(q[1]), res)
             gpu.res_unref(res)
+            let blk = res_blocks[res]
+            if blk != nil:
+                ipc.shm_close(blk[1])         # (the host forgot the resource and its backing; the memory behind it was never given back: about 160 Mesa programs used it all up)
             res_blocks[res] = nil
             ipc.send(src, "ok")
         elif op == "gexec":

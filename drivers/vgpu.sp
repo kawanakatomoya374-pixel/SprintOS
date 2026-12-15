@@ -286,6 +286,10 @@ export class Gpu:
             i += 1
         uio.poke8(r + 32 + i, 0)
         return self.command(96)
+    # the host forgets a rendering context (its resources are detached by the caller first)
+    func ctx_destroy(self, ctx):
+        let r = self.ctx_cmd(CMD_CTX_DESTROY, ctx)
+        return self.command(24)
     # a 3D resource (target 2 = 2D texture): bind bits 2 render target, 8 sampler view, 1 << 18 scanout, ... as in virgl_protocol.h; format 2 = B8G8R8X8, 1 = B8G8R8A8
     func res3d(self, id, target, fmt, bind, w, h, flags = 0):
         let r = self.start_cmd(self.ctrl, CMD_RESOURCE_CREATE_3D)
