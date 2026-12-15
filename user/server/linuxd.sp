@@ -1580,6 +1580,25 @@ func dri_version_str(g, base, off, s):
         wr(g, ptr, data.slice(0, imin(len(data), cap)))
     return len(data)
 
+# ioctl on a dmabuf descriptor: DMA_BUF_IOCTL_SYNC {flags}. A buffer a virgl context drew into lives on the host until it is transferred: a reader that is about to look at it
+# through mmap() (START | READ) gets the pixels pulled into the shared pages first. (The writer side needs nothing: the GPU reads what it renders itself.)
+func dmabuf_ioctl(g, f, a):
+    if a[1] != 0x40086200:
+        return -ENOTTY
+    let b = rd(g, a[2], 8)
+    if b == nil:
+        return -EFAULT
+    let fl = u64(b, 0)
+    if (fl & 4) == 0 and (fl & 1) != 0:             # START with READ
+        let bo = f.bo
+        if bo["w"] != nil and bo["ctx"] != nil and bo["ctx"] != 0:
+            let stride = bo["stride"] if bo["stride"] != nil and bo["stride"] != 0 else bo["w"] * 4
+            let r = gpu_call("gxfer\t" .. to_string(bo["ctx"]) .. "\t" .. to_string(bo.res) .. "\t0\t0\t0\t0\t" .. to_string(bo["w"]) .. "\t" .. to_string(bo["h"]) .. "\t" .. to_string(bo["d"]) .. "\t0\t" .. to_string(stride) .. "\t0\t0")
+            if r == nil or r[0] != "ok":
+                return -EIO
+            gpu_call("gsync")
+    return 0
+
 func dri_ioctl(g, f, a):
     let req = a[1]
     let arg = a[2]
@@ -1712,7 +1731,7 @@ func virtgpu_ioctl(g, f, n, arg):
             return -ENOMEM
         let h = f.next_h
         f.next_h += 1
-        f.bos[h] = {res: to_int(r[1]), seg: to_int(r[2]), bytes: to_int(r[3]), size: size}
+        f.bos[h] = {res: to_int(r[1]), seg: to_int(r[2]), bytes: to_int(r[3]), size: size, ctx: ctx, w: u32(b, 12), h: u32(b, 16), d: imax(u32(b, 20), 1), stride: u32(b, 52)}
         let o = copy_bytes(b, 56)
         put32(o, 40, h)
         put32(o, 44, to_int(r[1]))
@@ -1781,6 +1800,8 @@ func sys_ioctl(g, a):
         return -EBADF
     if f.kind == "dri":
         return dri_ioctl(g, f, a)
+    if f.kind == "dmabuf":
+        return dmabuf_ioctl(g, f, a)
     if f.kind == "ptm" or f.kind == "pts":
         return pty_ioctl(g, f, a)
     return -ENOTTY
