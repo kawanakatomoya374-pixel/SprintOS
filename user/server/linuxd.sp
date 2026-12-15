@@ -207,6 +207,7 @@ class Guest:
     let exe = ""
     let calls = 0
     let parent = 0
+    let pgid = 0              # process group (0: the group of its own pid; a child starts in its parent's group)
     let children = nil        # pid -> true: started by this program and not yet waited for
     let zombies = nil         # pid -> exit status of children that ended before the wait
     let waiting = nil         # a blocked wait4: [pid filter, status address, options, thread]
@@ -2669,6 +2670,7 @@ func do_fork(g, sp, tls):
     let c = Guest(pid, 0)
     release_fds(c)
     c.parent = g.pid
+    c.pgid = pgid_of(g)
     c.cwd = g.cwd
     c.brk = g.brk
     c.brk_end = g.brk_end
@@ -3457,15 +3459,66 @@ func post_signal(g, tid, sig, info):
             return 0
     return 0
 
+func pgid_of(g):
+    return g.pgid if g.pgid != 0 else g.pid
+
+# kill(2): a pid, 0 (the caller's process group), -1 (every process but the caller) or -pgid (a process group)
 func sys_kill(g, a):
     let pid = i32(a[0])
     let sig = a[1]
-    let t = guests[pid if pid > 0 else g.pid]
-    if t == nil:
+    if pid > 0:
+        let t = guests[pid]
+        if t == nil:
+            return -3
+        if sig == 0:
+            return 0
+        return post_signal(t, 0, sig, nil)
+    let targets = []
+    for p in keys(guests):
+        let t = guests[p]
+        if t == nil:
+            continue
+        if pid == -1:
+            if t.pid != g.pid and t.pid > 1:
+                targets.append(t)
+        elif pgid_of(t) == (pgid_of(g) if pid == 0 else -pid):
+            targets.append(t)
+    if len(targets) == 0:
         return -3
     if sig == 0:
         return 0
-    return post_signal(t, 0, sig, nil)
+    let r = 0
+    for t in targets:
+        let one = post_signal(t, 0, sig, nil)
+        if one < 0 and r == 0:
+            r = one
+    return r
+
+# setpgid(pid, pgid): pid 0 is the caller, pgid 0 is pid; only the caller and its children may be moved
+func sys_setpgid(g, a):
+    let pid = i32(a[0])
+    let t = g if pid == 0 else guests[pid]
+    if t == nil or (t.pid != g.pid and t.parent != g.pid):
+        return -3
+    let pg = i32(a[1])
+    if pg < 0:
+        return -EINVAL
+    t.pgid = pg if pg != 0 else t.pid
+    return 0
+
+func sys_getpgid(g, a):
+    let pid = i32(a[0])
+    let t = g if pid == 0 else guests[pid]
+    if t == nil:
+        return -3
+    return pgid_of(t)
+
+func sys_getpgrp(g, a):
+    return pgid_of(g)
+
+func sys_setsid(g, a):
+    g.pgid = g.pid
+    return g.pid
 
 func sys_tgkill(g, a):
     let t = tmap[a[1]]
@@ -7871,7 +7924,7 @@ func setup():
     table[104] = sys_getuid
     table[107] = sys_getuid
     table[108] = sys_getuid
-    table[111] = sys_getpid
+    table[111] = sys_getpgrp
     table[131] = sys_sigaltstack
     table[158] = sys_arch_prctl
     table[186] = sys_gettid
@@ -7924,12 +7977,12 @@ func setup():
     table[100] = sys_times
     table[105] = sys_noop_ok
     table[106] = sys_noop_ok
-    table[109] = sys_noop_ok
-    table[112] = sys_getpid
+    table[109] = sys_setpgid
+    table[112] = sys_setsid
     table[113] = sys_noop_ok
     table[115] = sys_getgroups
     table[118] = sys_getresuid
-    table[121] = sys_getpid
+    table[121] = sys_getpgid
     table[124] = sys_getpid
     table[137] = sys_statfs
     table[138] = sys_statfs
