@@ -27,6 +27,7 @@ import uinput
 import mediaui
 import ime
 import str
+import hash
 
 func log(s):
     print("[guid] " .. s)
@@ -188,7 +189,7 @@ const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
 const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
-let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", ai_memory: "", lock_hash: "", lock_boot: false, aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
 
 func load_settings():
     try:
@@ -202,9 +203,11 @@ func load_settings():
                 settings.scale = v.scale
             if "storetest" in v and type(v.storetest) == "string":
                 settings.storetest = v.storetest          # a test aid: the store installs this app by itself when the catalog arrives and starts it
-            for k in ["ai_base", "ai_model", "ai_key", "ai_local", "aitest"]:
+            for k in ["ai_base", "ai_model", "ai_key", "ai_local", "aitest", "ai_memory", "lock_hash"]:
                 if k in v and type(v[k]) == "string":
                     settings[k] = v[k]
+            if "lock_boot" in v and type(v.lock_boot) == "bool":
+                settings.lock_boot = v.lock_boot
             if "ai_think" in v and type(v.ai_think) == "int" and v.ai_think >= 0 and v.ai_think <= 3:
                 settings.ai_think = v.ai_think
             if "ai_lmodel" in v and type(v.ai_lmodel) == "string":
@@ -861,7 +864,22 @@ func open_settings(ic = nil):
                             gui.label("The second pointer is on the Pointer tab.", 1, 0)], 4, 8)
     let startup = gui.column([gui.label("Open at start"), gui.dropdown(AUTOSTARTS, AUTOSTARTS.index_of(settings.autostart) if settings.autostart in AUTOSTARTS else 0, on_autostart),
                               gui.label("The program opens by itself when the desktop is up.", 1, 0)], 4, 8)
-    desk.open_window("Settings", p[0], p[1], 460, 340, gui.tabs(["Appearance", "Display", "Sound", "Mouse", "Pointer", "Startup", "Time", "System"], [look, display, sound, mouse, pointer, startup, time, about]))
+    let lockpw = gui.input("", "New password (empty = none)")
+    lockpw.password = true
+    let lockst = gui.label("Password: " .. ("set" if settings.lock_hash != "" else "none"), 1, 0)
+    func on_lockpw(w):
+        settings.lock_hash = lock_hash_of(lockpw.text.trim()) if lockpw.text.trim() != "" else ""
+        if settings.lock_hash == "":
+            settings.lock_boot = false
+        lockpw.set_text("")
+        lockst.set_text("Password: " .. ("set" if settings.lock_hash != "" else "none"))
+        save_settings()
+    func on_lockboot(w):
+        settings.lock_boot = w.checked and settings.lock_hash != ""
+        save_settings()
+    let lock = gui.column([gui.label("Lock screen (Start > Lock, or Ctrl+Alt+L)", 1, 0), lockpw, gui.row([gui.button("Set password", on_lockpw), gui.button("Lock now", lock_now)], 6, 0), lockst,
+                           gui.checkbox("Lock at start (needs a password)", settings.lock_boot, on_lockboot)], 4, 8)
+    desk.open_window("Settings", p[0], p[1], 460, 340, gui.tabs(["Appearance", "Display", "Sound", "Mouse", "Pointer", "Startup", "Lock", "Time", "System"], [look, display, sound, mouse, pointer, startup, lock, time, about]))
     log("open Settings")
 
 func power_off(app):
@@ -1168,6 +1186,12 @@ const AI_MODEL = "openai/gpt-oss-20b"
 const AI_SYSTEM = "You are a friendly assistant inside SprintOS. Answer briefly and clearly, in the language of the question."
 let chat = nil
 
+# the 256-character memory (settings.ai_memory) is told to the assistant in every conversation
+func ai_system():
+    if settings.ai_memory == "":
+        return AI_SYSTEM
+    return AI_SYSTEM .. " Remember this about the user: " .. settings.ai_memory
+
 func ai_say(t):
     if chat != nil:
         chat.view.set_notice(t)
@@ -1183,11 +1207,12 @@ func ai_new(v):
     if chat == nil or chat.busy:
         return nil
     chat.msgs = []
+    chat.id = 0
     chat.view.clear()
     ai_say("")
 
 func ai_local_prompt():
-    let t = [AI_SYSTEM, ""]
+    let t = [ai_system(), ""]
     for m in chat.msgs:
         t.append(("User: " if m.role == "user" else "Assistant: ") .. m.content)
     t.append("Assistant:")
@@ -1211,7 +1236,7 @@ func ai_send(v, text):
     if settings.ai_engine == "local":
         ai_local_start(svc)
         return nil
-    let msgs = [{role: "system", content: AI_SYSTEM}] + chat.msgs
+    let msgs = [{role: "system", content: ai_system()}] + chat.msgs
     let mname = settings.ai_model if settings.ai_model != "" else AI_MODEL
     let req = {model: mname, messages: msgs, max_tokens: 1024 + 1024 * settings.ai_think}
     if mname.find("gpt-oss") >= 0:
@@ -1257,7 +1282,7 @@ func ai_mkdirs():
 
 # the prompt of a model: its own chat template around the conversation; [text, stop text]
 func ai_build_prompt(tmpl, msgs):
-    let sys = AI_SYSTEM
+    let sys = ai_system()
     let t = ""
     if tmpl == "chatml" or tmpl == "qwen3":
         t = "<|im_start|>system\n" .. sys .. "<|im_end|>\n"
@@ -1386,6 +1411,7 @@ func ai_local_done():
         return nil
     chat.msgs.append({role: "assistant", content: out})
     ai_show("AI", out)
+    ai_commit()
     try:
         let lg = disk_conn().read_file(chat.out .. ".log").split("\n")[0]
         ai_say(lg.replace("[sp-ai] ", "") if lg.starts_with("[sp-ai]") else "")
@@ -1568,6 +1594,7 @@ func ai_message(q):
         return nil
     chat.msgs.append({role: "assistant", content: r[1].trim()})
     ai_show("AI", r[1].trim())
+    ai_commit()
     ai_say("")
 
 func ai_settings(b):
@@ -1661,6 +1688,138 @@ func ai_pick_model(v, key):
     ai_sync_view()
     ai_say("")
 
+# ---- conversation history (/etc/ai.history on the disk) and the 256-character memory ------------------------------------------------
+const AI_HIST = "/etc/ai.history"
+const AI_HIST_MAX = 20
+
+# cut s to at most n bytes without splitting a UTF-8 character
+func utf8_cut(s, n):
+    if len(s) <= n:
+        return s
+    let i = n
+    while i > 0 and (s[i] & 192) == 128:
+        i -= 1
+    return s.slice(0, i)
+
+func hist_load():
+    try:
+        let v = json.parse(disk_conn().read_file(AI_HIST))
+        if type(v) == "table" and "chats" in v and type(v.chats) == "array":
+            return v.chats
+    catch e:
+        pass
+    return []
+
+func hist_store(chats):
+    try:
+        try:
+            disk_conn().mkdir("/etc")
+        catch e:
+            pass
+        disk_conn().write_file(AI_HIST, json.stringify({chats: chats}))
+        disk_conn().sync()
+    catch e:
+        log("history not saved: " .. e.message)
+
+# the conversation is saved after every answer (the newest AI_HIST_MAX conversations are kept)
+func ai_commit():
+    if chat == nil or len(chat.msgs) == 0:
+        return nil
+    let chats = hist_load()
+    if chat.id == 0:
+        let top = 0
+        for c in chats:
+            if c.id > top:
+                top = c.id
+        chat.id = top + 1
+    let title = "Chat"
+    for m in chat.msgs:
+        if m.role == "user":
+            title = utf8_cut(m.content.replace("\n", " "), 48)
+            break
+    let msgs = []
+    for m in chat.msgs:
+        msgs.append({role: m.role, content: utf8_cut(m.content, 6000)})
+    let out = []
+    for c in chats:
+        if c.id != chat.id:
+            out.append(c)
+    out.append({id: chat.id, title: title, msgs: msgs})
+    while len(out) > AI_HIST_MAX:
+        out.remove_at(0)
+    hist_store(out)
+
+func ai_history_open(b):
+    let chats = hist_load()
+    let items = []
+    let ids = []
+    let i = len(chats) - 1
+    while i >= 0:
+        items.append(chats[i].title .. "  (" .. to_string(len(chats[i].msgs)) .. ")")
+        ids.append(i)
+        i -= 1
+    let p = place()
+    let lb = gui.listbox(items if len(items) > 0 else ["(no saved conversations yet)"], nil, 9)
+    lb.set_size(330, 100)
+    let frame = nil
+    func pick():
+        if len(items) == 0 or lb.selected < 0:
+            return nil
+        return chats[ids[lb.selected]]
+    func open_it(w):
+        let c = pick()
+        if c == nil or chat == nil:
+            return nil
+        if chat.busy:
+            ai_say("Wait for the answer first")
+            return nil
+        chat.msgs = []
+        chat.id = c.id
+        chat.view.clear()
+        for m in c.msgs:
+            chat.msgs.append({role: m.role, content: m.content})
+            ai_show("You" if m.role == "user" else "AI", m.content)
+        ai_say("Opened: " .. c.title)
+        desk.close_frame(frame)
+    func del_it(w):
+        let c = pick()
+        if c == nil:
+            return nil
+        let keep = []
+        for x in chats:
+            if x.id != c.id:
+                keep.append(x)
+        hist_store(keep)
+        if chat != nil and chat.id == c.id:
+            chat.id = 0
+        desk.close_frame(frame)
+        ai_history_open(b)
+    func del_all(w):
+        hist_store([])
+        if chat != nil:
+            chat.id = 0
+        desk.close_frame(frame)
+    frame = desk.open_window("Chat history", p[0], p[1], 360, 210, gui.column([lb, gui.row([gui.button("Open", open_it), gui.button("Delete", del_it), gui.button("Delete all", del_all)], 6, 0)], 6, 6))
+
+func ai_memory_open(b):
+    let p = place()
+    let ta = gui.textarea(settings.ai_memory, 5)
+    ta.max_len = 256
+    let count = gui.label(to_string(settings.ai_memory.char_count()) .. " / 256 characters", 1, 0)
+    func changed(w):
+        count.set_text(to_string(ta.text.char_count()) .. " / 256 characters")
+    ta.on_change = changed
+    let frame = nil
+    func save(w):
+        settings.ai_memory = ta.text.trim()
+        save_settings()
+        ai_say("Memory saved (" .. to_string(settings.ai_memory.char_count()) .. " characters): the assistant sees it in every chat")
+        desk.close_frame(frame)
+    func clear(w):
+        ta.set_text("")
+    frame = desk.open_window("Memory", p[0], p[1], 360, 220, gui.column([gui.label("Things the assistant should always remember (for example your name or how you like answers). At most 256 characters.", 1, 340), ta, count,
+                                                                         gui.row([gui.button("Save", save), gui.button("Clear", clear)], 6, 0)], 6, 6))
+
 func ai_open(ic = nil):
     if chat != nil:
         desk.activate(chat.frame)
@@ -1683,8 +1842,10 @@ func ai_open(ic = nil):
     view.on_ctx = on_ctx
     view.on_think = on_think
     view.on_settings = ai_settings
+    view.on_memory = ai_memory_open
+    view.on_history = ai_history_open
     view.suggestions = ["Explain what SprintOS is", "Teach me a few terminal commands", "Write a short poem about the sea"]
-    chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil}
+    chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil, id: 0}
     ai_sync_view()
     view.set_size(560, 420)
     chat.frame = desk.open_window("AI Chat", p[0], p[1], 560, 446, view)
@@ -2324,6 +2485,117 @@ func cos_menu():
     if len(es) == 0:
         return [["(no C-OS programs found)", nil]]
     return es
+# ---- lock screen -------------------------------------------------------------------------------------------------------------------
+# A full-screen modal: it covers the desktop and takes every mouse and key event; the password (if one is set) is kept as a salted-by-name SHA-256 in settings.lock_hash.
+const SEG = {"0": "abcdef", "1": "bc", "2": "abdeg", "3": "abcdg", "4": "bcfg", "5": "acdfg", "6": "acdefg", "7": "abc", "8": "abcdefg", "9": "abcdfg"}
+let locked = false
+
+func lock_hash_of(pw):
+    let d = hash.sha256("sprintos-lock:" .. pw)
+    let hx = "0123456789abcdef"
+    let out = ""
+    for b in d:
+        out = out .. hx.slice(b // 16, b // 16 + 1) .. hx.slice(b % 16, b % 16 + 1)
+    return out
+
+# one seven-segment digit, sz pixels high
+func lock_digit(c, x, y, sz, ch, col):
+    let t = imax(3, sz // 9)
+    let w = sz * 55 // 100
+    let h2 = (sz - 3 * t) // 2
+    let on = SEG[ch]
+    let segs = {a: [x + t, y, w - 2 * t, t], b: [x + w - t, y + t, t, h2], c: [x + w - t, y + 2 * t + h2, t, h2], d: [x + t, y + sz - t, w - 2 * t, t],
+                e: [x, y + 2 * t + h2, t, h2], f: [x, y + t, t, h2], g: [x + t, y + t + h2, w - 2 * t, t]}
+    for k in ["a", "b", "c", "d", "e", "f", "g"]:
+        if on.find(k) >= 0:
+            let r = segs[k]
+            c.fill_round_rect(r[0], r[1], r[2], r[3], t // 2, col)
+
+class LockView extends gui.Widget:
+    let input = nil
+    let msg = ""
+    let tries = 0
+    override func init(self, w, h):
+        super(0, 0, w, h)
+        let f = gui.input("", "Password")
+        f.password = true
+        f.w = 220
+        f.x = (w - 220) // 2
+        f.y = h // 2 + 70
+        f.on_submit = w2 => self.try_unlock()
+        self.input = f
+        self.add(f)
+    func try_unlock(self):
+        let pw = self.input.text
+        if settings.lock_hash == "" or lock_hash_of(pw) == settings.lock_hash:
+            locked = false
+            log("screen unlocked")
+            desk.close_modal()
+            return nil
+        self.tries += 1
+        self.msg = "Wrong password"
+        self.input.set_text("")
+        self.dirty()
+    override func draw_self(self, c, ax, ay):
+        let top = 0x0b1730
+        let bot = 0x1f3f73
+        for i in range(0, self.h, 4):
+            let t = i * 255 // self.h
+            let r = ((top >> 16) & 255) * (255 - t) // 255 + ((bot >> 16) & 255) * t // 255
+            let g = ((top >> 8) & 255) * (255 - t) // 255 + ((bot >> 8) & 255) * t // 255
+            let b = (top & 255) * (255 - t) // 255 + (bot & 255) * t // 255
+            c.fill_rect(ax, ay + i, self.w, 4, (r << 16) | (g << 8) | b)
+        let clock = clockfmt.clock(rtc.now(), settings.tz, settings.h24)
+        let sz = imin(self.h // 4, 120)
+        let dw = sz * 55 // 100 + sz // 6
+        let n = 0
+        for i in range(len(clock)):
+            let ch = clock.slice(i, i + 1)
+            if ch in SEG:
+                n += 1
+        let total = n * dw + (sz // 4 if len(clock) > n else 0)
+        let x = ax + (self.w - total) // 2
+        let y = ay + self.h // 2 - sz - 50
+        for i in range(len(clock)):
+            let ch = clock.slice(i, i + 1)
+            if ch in SEG:
+                lock_digit(c, x, y, sz, ch, 0xffffff)
+                x += dw
+            elif ch == ":":
+                c.fill_circle(x + 2, y + sz // 3, 3, 0xffffff)
+                c.fill_circle(x + 2, y + 2 * sz // 3, 3, 0xffffff)
+                x += sz // 8
+        let d = rtc.date_text().slice(0, 10)
+        c.text(ax + (self.w - c.text_width(d)) // 2, y + sz + 14, d, 0xc8d4ea)
+        c.fill_circle(ax + self.w // 2, ay + self.h // 2 + 22, 22, 0xd97757)
+        c.text(ax + self.w // 2 - 3, ay + self.h // 2 + 18, "S", 0xffffff)
+        let hint = "Locked" if settings.lock_hash != "" else "Press Enter to unlock"
+        c.text(ax + (self.w - c.text_width(hint)) // 2, ay + self.h // 2 + 50, hint, 0xc8d4ea)
+        if self.msg != "":
+            c.text(ax + (self.w - c.text_width(self.msg)) // 2, ay + self.h // 2 + 100, self.msg, 0xff8a80)
+        if settings.lock_hash == "":
+            self.input.visible = false
+    override func on_key(self, k):
+        if settings.lock_hash == "" and k == "Enter":
+            self.try_unlock()
+
+func lock_open():
+    if desk.popup != nil:
+        desk.popup.close()
+    let v = LockView(W // S, H // S)
+    locked = true
+    desk.open_modal(v, w => lock_open())
+    desk.set_focus(v.input if settings.lock_hash != "" else v)
+    log("screen locked")
+
+func lock_now(a = nil):
+    if not locked:
+        lock_open()
+
+desk.bind("Ctrl+Alt+L", lock_now)
+desk.bind("Alt+Ctrl+L", lock_now)
+if settings.lock_boot and settings.lock_hash != "":
+    desk.after(600, lock_now)
 
 func make_start(d):
     let rec = []
@@ -2338,7 +2610,7 @@ func make_start(d):
             "-",
             ["Search...", a => open_search()],
             "-",
-            ["Restart", restart], ["Power off", power_off]]
+            ["Lock", lock_now], ["Restart", restart], ["Power off", power_off]]
 
 if settings.debug:
     desk.every(1000, debug_screens)
