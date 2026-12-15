@@ -3188,8 +3188,8 @@ func sys_uname(g, a):
     return wr(g, a[0], sslcore.concat([b]))
 
 func sys_arch_prctl(g, a):
-    if a[0] == 0x1002:
-        lx.setfs(g.pid, a[1])
+    if a[0] == 0x1002:                          # ARCH_SET_FS: the calling thread's FS base (the main thread's id is the process id)
+        lx.setfs(cur_tid, a[1])
         return 0
     if a[0] == 0x1001:                          # ARCH_SET_GS: the thread's GS base (Firefox's wasm sandboxes keep their memory base in it)
         lx.setgs(cur_tid, a[1])
