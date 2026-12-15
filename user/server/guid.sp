@@ -189,7 +189,7 @@ const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
 const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
-let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", ai_memory: "", lock_hash: "", lock_boot: false, aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", ai_memory: "", lock_hash: "", lock_boot: false, lock_idle: 0, aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
 
 func load_settings():
     try:
@@ -206,6 +206,8 @@ func load_settings():
             for k in ["ai_base", "ai_model", "ai_key", "ai_local", "aitest", "ai_memory", "lock_hash"]:
                 if k in v and type(v[k]) == "string":
                     settings[k] = v[k]
+            if "lock_idle" in v and type(v.lock_idle) == "int" and v.lock_idle >= 0 and v.lock_idle <= 240:
+                settings.lock_idle = v.lock_idle
             if "lock_boot" in v and type(v.lock_boot) == "bool":
                 settings.lock_boot = v.lock_boot
             if "ai_think" in v and type(v.ai_think) == "int" and v.ai_think >= 0 and v.ai_think <= 3:
@@ -877,8 +879,12 @@ func open_settings(ic = nil):
     func on_lockboot(w):
         settings.lock_boot = w.checked and settings.lock_hash != ""
         save_settings()
+    func on_lockidle(w):
+        settings.lock_idle = w.value
+        save_settings()
     let lock = gui.column([gui.label("Lock screen (Start > Lock, or Ctrl+Alt+L)", 1, 0), lockpw, gui.row([gui.button("Set password", on_lockpw), gui.button("Lock now", lock_now)], 6, 0), lockst,
-                           gui.checkbox("Lock at start (needs a password)", settings.lock_boot, on_lockboot)], 4, 8)
+                           gui.checkbox("Lock at start (needs a password)", settings.lock_boot, on_lockboot),
+                           gui.label("Lock after this many idle minutes (0 = never; needs a password)", 1, 0), gui.spinner(settings.lock_idle, 0, 240, 1, on_lockidle)], 4, 8)
     desk.open_window("Settings", p[0], p[1], 460, 340, gui.tabs(["Appearance", "Display", "Sound", "Mouse", "Pointer", "Startup", "Lock", "Time", "System"], [look, display, sound, mouse, pointer, startup, lock, time, about]))
     log("open Settings")
 
@@ -2592,6 +2598,12 @@ func lock_now(a = nil):
     if not locked:
         lock_open()
 
+# automatic lock: no mouse or key event for settings.lock_idle minutes (only with a password)
+func lock_watch(a):
+    if settings.lock_idle > 0 and settings.lock_hash != "" and not locked and desk.now - desk.last_ev >= settings.lock_idle * 60000:
+        lock_open()
+
+desk.every(5000, lock_watch)
 desk.bind("Ctrl+Alt+L", lock_now)
 desk.bind("Alt+Ctrl+L", lock_now)
 if settings.lock_boot and settings.lock_hash != "":
