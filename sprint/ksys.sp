@@ -1,5 +1,6 @@
 # ksys: the system-call table for user processes (Linux x86-64 numbering, so musl runs unmodified).
 import hw
+import k
 import kmem
 import kproc
 import shm
@@ -178,6 +179,11 @@ export func dispatch(p):
         let m = hw.mem_info()
         p.space.write64(arg(p, 0), m[0])
         p.space.write64(arg(p, 0) + 8, kmem.free_count() * 4096)
+        let n = 0
+        for c in range(8):
+            if k.ready(c):
+                n += 1
+        p.space.write64(arg(p, 0) + 16, n if n > 0 else 1)     # [2]: the processors that are running
         return 0
     if nr == 1008:   # rtc(out): year month day hour minute second
         let t = rtc.now()

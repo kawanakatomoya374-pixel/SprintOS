@@ -2820,8 +2820,14 @@ func sys_symlinkat(g, a):
         return -errno_of(e.kind)
     return 0
 
+func cpu_count():                   # the processors the kernel runs (gdev.mem_info()[2]), 1..8
+    let n = gdev.mem_info()[2]
+    if n < 1:
+        return 1
+    return n if n < 8 else 8
+
 func sys_sched_getaffinity(g, a):
-    wr(g, a[2], sslcore.concat([[1, 0, 0, 0, 0, 0, 0, 0]]))
+    wr(g, a[2], sslcore.concat([[(1 << cpu_count()) - 1, 0, 0, 0, 0, 0, 0, 0]]))
     return 8
 
 func cancel_wait4(g):
@@ -5514,7 +5520,11 @@ func proc_text(g, path):
     if rest == "/limits":
         return "Limit                     Soft Limit           Hard Limit           Units     \nMax stack size            8388608              unlimited            bytes     \nMax open files            1024                 4096                 files     \n"
     if path == "/proc/cpuinfo":
-        return "processor\t: 0\nvendor_id\t: SprintOS\ncpu family\t: 6\nmodel\t\t: 1\nmodel name\t: SprintOS virtual CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc msr pae cx8 apic sep cmov pat mmx fxsr sse sse2 syscall nx lm\nbogomips\t: 4000.00\nclflush size\t: 64\naddress sizes\t: 40 bits physical, 48 bits virtual\n\n"
+        let n = cpu_count()
+        let out = ""
+        for i in range(n):
+            out = out .. "processor\t: " .. to_string(i) .. "\nvendor_id\t: SprintOS\ncpu family\t: 6\nmodel\t\t: 1\nmodel name\t: SprintOS virtual CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: " .. to_string(n) .. "\ncore id\t\t: " .. to_string(i) .. "\ncpu cores\t: " .. to_string(n) .. "\nflags\t\t: fpu tsc msr pae cx8 apic sep cmov pat mmx fxsr sse sse2 syscall nx lm\nbogomips\t: 4000.00\nclflush size\t: 64\naddress sizes\t: 40 bits physical, 48 bits virtual\n\n"
+        return out
     if path == "/proc/meminfo":
         let mi = gdev.mem_info()                      # [total, free] bytes of the machine (so programs such as the local AI size their memory use by the truth)
         let tot = to_string(mi[0] // 1024)
@@ -5527,7 +5537,11 @@ func proc_text(g, path):
     if path == "/proc/loadavg":
         return "0.00 0.00 0.00 1/" .. to_string(len(guests) + 1) .. " " .. to_string(g.pid) .. "\n"
     if path == "/proc/stat":
-        return "cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 100 0 100 10000 0 0 0 0 0 0\nbtime 1700000000\n"
+        let n = cpu_count()
+        let st = "cpu  100 0 100 10000 0 0 0 0 0 0\n"
+        for i in range(n):
+            st = st .. "cpu" .. to_string(i) .. " 100 0 100 10000 0 0 0 0 0 0\n"
+        return st .. "btime 1700000000\n"
     if path == "/proc/sys/vm/overcommit_memory":
         return "1\n"
     if path == "/proc/sys/kernel/pid_max":

@@ -231,12 +231,13 @@ static SpStatus d_lock_stat(SpVM *vm, int argc, const SpValue *argv, SpValue *re
 static SpStatus d_mem_info(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
     (void)argc;
     (void)argv;
-    uint64_t m[2] = {0, 0};
+    uint64_t m[3] = {0, 0, 1};
     (void)sc3(1006, (long)(uintptr_t)m, 0, 0);
-    SpStatus s = sp_new_array(vm, 2, ret);
+    SpStatus s = sp_new_array(vm, 3, ret);
     if (s != SP_OK) return s;
     (void)sp_array_push(vm, *ret, sp_int((int64_t)m[0]));
     (void)sp_array_push(vm, *ret, sp_int((int64_t)m[1]));
+    (void)sp_array_push(vm, *ret, sp_int((int64_t)m[2]));
     return SP_OK;
 }
 static SpStatus d_rtc(SpVM *vm, int argc, const SpValue *argv, SpValue *ret) {
