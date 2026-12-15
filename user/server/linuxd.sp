@@ -8384,6 +8384,100 @@ func cosapp_run(src_pid, q):
     net.link.sync_wait = false
     net.st.async_mode = true
 
+# ---- AI chat (Ring3): the chat window of the desktop asks ("ai\tchat\t<base>\t<key>") to POST the JSON request it wrote to /etc/ai.req to <base>/chat/completions
+# (an OpenAI-compatible API: Groq, OpenAI, a llama.cpp server on the network ...). <base> is https://host/path (TLS, checked against the CA bundle) or http://host:port/path.
+# The answer's body is written to /etc/ai.resp and the desktop is told ("ai_done\t<status>"); the key only ever goes into the Authorization header of this connection.
+func ai_split(base):
+    let https = base.starts_with("https://")
+    let rest = base.slice(8 if https else 7, len(base))
+    let slash = rest.find("/")
+    let hostport = rest.slice(0, slash) if slash >= 0 else rest
+    let path = rest.slice(slash, len(rest)) if slash >= 0 else ""
+    while path.ends_with("/"):
+        path = path.slice(0, len(path) - 1)
+    let port = 443 if https else 80
+    let colon = hostport.find(":")
+    let host = hostport
+    if colon >= 0:
+        host = hostport.slice(0, colon)
+        port = to_int(hostport.slice(colon + 1, len(hostport)))
+    return {https: https, host: host, port: port, path: path}
+
+func ai_post(base, key, body):
+    let u = ai_split(base)
+    let st = net.st
+    let ip = st.resolve(u.host)
+    if ip == nil or ip == 0:
+        throw error("EAI", "cannot resolve " .. u.host)
+    let c = st.tcp_connect(ip, u.port, 8000)
+    if c == nil:
+        throw error("EAI", "cannot connect to " .. u.host)
+    let hdrs = ["Content-Type: application/json", "Accept: application/json"]
+    if key != "":
+        hdrs.append("Authorization: Bearer " .. key)
+    let path = u.path .. "/chat/completions"
+    if u.https:
+        let roots = []
+        try:
+            roots = sprintssl.load_roots(sslcore.to_str(fs.read_bytes("/etc/ssl/certs/ca-certificates.crt")))
+        catch e:
+            roots = []
+        if len(roots) == 0:
+            st.tcp_close(c)
+            throw error("EAI", "no CA bundle at /etc/ssl/certs/ca-certificates.crt")
+        let now = nil
+        try:
+            now = sprintssl.unix_time(urtc.now())
+        catch e:
+            now = nil
+        let t = sprintssl.TcpTransport(st, c)
+        let conn = sprintssl.connect(t, u.host, roots, now)
+        let r = sprintssl.http_request(conn, u.host, "POST", path, hdrs, body, 120000)
+        conn.close()
+        try:
+            t.close()
+        catch e:
+            pass
+        return r
+    st.tcp_send(c, sslcore.from_str("POST " .. path .. " HTTP/1.0\r\nHost: " .. u.host .. "\r\n" .. hdrs.join("\r\n") .. "\r\nContent-Length: " .. to_string(len(body)) .. "\r\nConnection: close\r\n\r\n").to_array())
+    st.tcp_send(c, body.to_array())
+    st.tcp_flush(c, 10000)
+    let buf = []
+    while true:
+        let p = st.tcp_recv(c, 65536, 120000)
+        if p == nil or len(p) == 0:
+            break
+        buf.extend(p)
+    st.tcp_close(c)
+    let b = typed.u8(buf)
+    let he = -1
+    for i in range(len(buf) - 3):
+        if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10:
+            he = i + 4
+            break
+    if he < 0:
+        throw error("EAI", "no answer from " .. u.host)
+    let head = sslcore.to_str(b.slice(0, he))
+    return {status: to_int(head.slice(9, 12)), body: b.slice(he, len(buf))}
+
+func ai_run(src_pid, q):
+    if not net_up():
+        ipc.send(src_pid, "ai_err\tthe network is not available")
+        return nil
+    net.link.sync_wait = true
+    net.st.async_mode = false
+    try:
+        let body = fs.read_bytes("/etc/ai.req")                  # (bytes: the text is UTF-8)
+        log("ai chat " .. q[2] .. " (" .. to_string(len(body)) .. " bytes)")
+        let r = ai_post(q[2], q[3] if len(q) > 3 else "", body)
+        fs.write_bytes("/etc/ai.resp", r.body, 0, true)
+        ipc.send(src_pid, "ai_done\t" .. to_string(r.status))
+    catch e:
+        log("ai failed: " .. to_string(e))
+        ipc.send(src_pid, "ai_err\t" .. to_string(e))
+    net.link.sync_wait = false
+    net.st.async_mode = true
+
 func serve_request(src, text):
     if aud_srv != nil and src == aud_srv:
         audio_reply()
@@ -8391,6 +8485,9 @@ func serve_request(src, text):
     let q = text.split("\t")
     if q[0] == "cosapp":
         cosapp_run(src, q)
+        return true
+    if q[0] == "ai":
+        ai_run(src, q)
         return true
     if q[0] == "run":
         let argv = q[2].split("\x1f") if len(q) > 2 and q[2] != "" else [q[1]]

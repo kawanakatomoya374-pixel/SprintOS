@@ -14,6 +14,7 @@ import proc
 import vfs
 import wm
 import shellx
+import chatui
 import psys
 import urtc as rtc
 import clockfmt
@@ -186,7 +187,7 @@ const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
 const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
-let settings = {store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+let settings = {ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
 
 func load_settings():
     try:
@@ -200,6 +201,11 @@ func load_settings():
                 settings.scale = v.scale
             if "storetest" in v and type(v.storetest) == "string":
                 settings.storetest = v.storetest          # a test aid: the store installs this app by itself when the catalog arrives and starts it
+            for k in ["ai_base", "ai_model", "ai_key", "ai_local", "aitest"]:
+                if k in v and type(v[k]) == "string":
+                    settings[k] = v[k]
+            if "ai_engine" in v and (v.ai_engine == "api" or v.ai_engine == "local"):
+                settings.ai_engine = v.ai_engine
             if "store" in v and type(v.store) == "string":
                 settings.store = v.store                  # the C-OS app store's address ("" = GitHub Pages; http://host:port/path/ for a mirror)
             if "tz" in v and type(v.tz) == "int" and v.tz >= -12 and v.tz <= 14:
@@ -1136,11 +1142,211 @@ func store_message(q):
         store.busy = false
         store_say("Error: " .. (q[1] if len(q) > 1 else "?"))
 
+class XSink:
+    let finished = false
+    let id = nil
+    func feed(self, b):
+        if settings.debug:
+            let t = []
+            for c in b:
+                t.append(str.from_codepoint(c) if c >= 32 and c < 127 else " ")
+            log("sp-xinput: " .. t.join(""))
+
+# ---- AI chat (all Ring3): a chat window for beginners. Two engines: "api" (an OpenAI-compatible service such as Groq: the Linux layer owns the network and
+# POSTs /etc/ai.req, see linuxd ai_run) and "local" (a command of the Linux layer, by default llama.cpp's llama-cli, reads /etc/ai.prompt and writes /etc/ai.out).
+const AI_BASE = "https://api.groq.com/openai/v1"
+const AI_MODEL = "openai/gpt-oss-20b"
+const AI_LOCAL = "/opt/ai/bin/llama-cli -m /opt/ai/model.gguf -no-cnv --no-display-prompt -n 400 -f /etc/ai.prompt"
+const AI_SYSTEM = "You are a friendly assistant inside SprintOS. Answer briefly and clearly, in the language of the question."
+let chat = nil
+
+func ai_say(t):
+    if chat != nil:
+        chat.view.set_notice(t)
+
+func ai_show(who, text):
+    chat.view.add_msg("user" if who == "You" else "assistant", text)
+
+func ai_idle():
+    chat.busy = false
+    chat.view.set_busy(false)
+
+func ai_new(v):
+    if chat == nil or chat.busy:
+        return nil
+    chat.msgs = []
+    chat.view.clear()
+    ai_say("")
+
+func ai_local_prompt():
+    let t = [AI_SYSTEM, ""]
+    for m in chat.msgs:
+        t.append(("User: " if m.role == "user" else "Assistant: ") .. m.content)
+    t.append("Assistant:")
+    return t.join("\n")
+
+func ai_send(v, text):
+    if chat == nil or chat.busy:
+        return nil
+    text = text.trim()
+    if text == "":
+        return nil
+    let svc = linux_service()
+    if svc == nil:
+        ai_say("The Linux layer did not start")
+        return nil
+    chat.msgs.append({role: "user", content: text})
+    ai_show("You", text)
+    chat.busy = true
+    chat.view.set_busy(true)
+    ai_say("")
+    if settings.ai_engine == "local":
+        ai_local_start(svc)
+        return nil
+    let msgs = [{role: "system", content: AI_SYSTEM}] + chat.msgs
+    let req = {model: settings.ai_model if settings.ai_model != "" else AI_MODEL, messages: msgs, max_tokens: 1024}
+    try:
+        disk_conn().write_file("/etc/ai.req", json.stringify(req))
+    catch e:
+        ai_idle()
+        ai_say("Cannot write the request: " .. e.message)
+        return nil
+    ipc.send(svc, "ai\tchat\t" .. (settings.ai_base if settings.ai_base != "" else AI_BASE) .. "\t" .. settings.ai_key)
+
+func ai_local_start(svc):
+    try:
+        disk_conn().write_file("/etc/ai.prompt", ai_local_prompt())
+        disk_conn().write_file("/etc/ai.out", "")
+    catch e:
+        ai_idle()
+        ai_say("Cannot write the prompt: " .. e.message)
+        return nil
+    let sh = find_shell()
+    if sh == nil:
+        ai_idle()
+        ai_say("No Linux shell on the disk (install a Linux pack from C-OS Apps)")
+        return nil
+    let cmd = settings.ai_local if settings.ai_local != "" else AI_LOCAL
+    let ses = {n: -1, queue: [], term: XSink(), frame: nil, last: "", sink: true}
+    ses.done = ai_local_done
+    pty_waiting.append(ses)
+    chat.ses = ses
+    let env = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/ai/bin", "HOME=/root", "LANG=C.UTF-8", "LD_LIBRARY_PATH=/opt/ai/bin"]
+    ipc.send(svc, "ptyrun\t24\t80\t/\t" .. sh .. "\t" .. sh .. "\x1f-c\x1f" .. cmd .. " > /etc/ai.out 2>/etc/ai.err\t" .. env.join("\x1f"))
+
+func ai_local_done():
+    if chat == nil:
+        return nil
+    let out = ""
+    try:
+        out = disk_conn().read_file("/etc/ai.out").trim()
+    catch e:
+        out = ""
+    ai_idle()
+    if out == "":
+        let err = ""
+        try:
+            err = disk_conn().read_file("/etc/ai.err").trim()
+        catch e:
+            err = ""
+        ai_say("The local model gave no answer" .. (": " .. err.slice(0, 120) if err != "" else " (is llama.cpp and /opt/ai/model.gguf installed?)"))
+        return nil
+    chat.msgs.append({role: "assistant", content: out})
+    ai_show("AI", out)
+    ai_say("")
+
+# the answer of an OpenAI-compatible service: choices[0].message.content
+func ai_reply_text(raw):
+    let v = nil
+    try:
+        v = json.parse(raw)
+    catch e:
+        return [false, "The answer is not JSON: " .. raw.slice(0, 160)]
+    if type(v) == "table" and "error" in v:
+        let er = v.error
+        return [false, (er.message if type(er) == "table" and "message" in er else to_string(er))]
+    try:
+        let c = v.choices[0].message.content
+        return [true, c if type(c) == "string" else to_string(c)]
+    catch e:
+        return [false, "Unexpected answer: " .. raw.slice(0, 160)]
+
+func ai_message(q):
+    if chat == nil:
+        return nil
+    ai_idle()
+    if q[0] == "ai_err":
+        ai_say("Error: " .. (q[1] if len(q) > 1 else "?"))
+        return nil
+    let raw = ""
+    try:
+        raw = disk_conn().read_file("/etc/ai.resp")
+    catch e:
+        ai_say("Cannot read the answer: " .. e.message)
+        return nil
+    let r = ai_reply_text(raw)
+    if not r[0]:
+        ai_say("Error (HTTP " .. (q[1] if len(q) > 1 else "?") .. "): " .. r[1])
+        return nil
+    chat.msgs.append({role: "assistant", content: r[1].trim()})
+    ai_show("AI", r[1].trim())
+    ai_say("")
+
+func ai_settings(b):
+    let p = place()
+    let eng = gui.dropdown(["Online (API key)", "Local (llama.cpp)"], 0 if settings.ai_engine == "api" else 1)
+    let base = gui.input(settings.ai_base if settings.ai_base != "" else AI_BASE)
+    let model = gui.input(settings.ai_model if settings.ai_model != "" else AI_MODEL)
+    let key = gui.input(settings.ai_key, "API key (for example a Groq key)")
+    let local = gui.input(settings.ai_local if settings.ai_local != "" else AI_LOCAL)
+    let note = gui.label("The key is kept on this computer only (/etc/sprintos.json) and sent only to the service above.", 1, 300)
+    let frame = nil
+    func save(w):
+        settings.ai_engine = "api" if eng.selected == 0 else "local"
+        settings.ai_base = base.text.trim()
+        settings.ai_model = model.text.trim()
+        settings.ai_key = key.text.trim()
+        settings.ai_local = local.text.trim()
+        save_settings()
+        ai_say("Saved: " .. ("online" if settings.ai_engine == "api" else "local"))
+        desk.close_frame(frame)
+    let grid = gui.grid(2, [gui.label("Engine"), eng, gui.label("Service URL"), base, gui.label("Model"), model, gui.label("API key"), key, gui.label("Local command"), local], 4, 4)
+    frame = desk.open_window("AI settings", p[0], p[1], 460, 220, gui.column([grid, note, gui.button("Save", save)], 6, 6))
+
+func ai_open(ic = nil):
+    if chat != nil:
+        desk.activate(chat.frame)
+        return nil
+    let p = place()
+    let view = chatui.ChatView(ai_send, "SprintOS AI")
+    view.on_new = ai_new
+    view.on_settings = ai_settings
+    view.suggestions = ["Explain what SprintOS is", "Teach me a few terminal commands", "Write a short poem about the sea"]
+    chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil}
+    view.set_size(560, 420)
+    chat.frame = desk.open_window("AI Chat", p[0], p[1], 560, 446, view)
+    func closing(f):
+        chat = nil
+        return true
+    chat.frame.on_close = closing
+    desk.set_focus(view.composer)
+    if settings.ai_engine == "api" and settings.ai_key == "" and settings.ai_base == "":
+        ai_say("Press Settings and enter your API key (for example from Groq) to start")
+    if settings.aitest != "":
+        let t = settings.aitest
+        settings.aitest = ""
+        ai_send(view, t)
+    log("open AI Chat")
+
+desk.every(400, a => (chat.view.tick() if chat != nil else nil))
+
 # messages from the Linux layer
 func linux_message(text):
     let q = text.split("\t")
     if q[0].starts_with("cosapp_"):
         store_message(q)
+    elif q[0] == "ai_done" or q[0] == "ai_err":
+        ai_message(q)
     elif q[0] == "shmseg":
         xdisplay_message(q)
     elif q[0] == "ok" and len(q) > 2:
@@ -1168,6 +1374,9 @@ func linux_message(text):
         if ses4 != nil:
             ses4.term.finished = true
             ses4.term.feed("\r\n[process finished]\r\n")
+            if ses4.done != nil:
+                ptys[to_int(q[1])] = nil
+                ses4.done()
 
 
 # ---- the Linux display: an X server (Xvfb) in the Linux layer keeps its screen in a shared file; guid shows it in a window ----
@@ -1184,16 +1393,6 @@ const XKEYS = {Enter: 0xff0d, Backspace: 0xff08, Tab: 0xff09, Escape: 0xff1b, Le
                F1: 0xffbe, F2: 0xffbf, F3: 0xffc0, F4: 0xffc1, F5: 0xffc2, F6: 0xffc3, F7: 0xffc4, F8: 0xffc5, F9: 0xffc6, F10: 0xffc7, F11: 0xffc8, F12: 0xffc9}
 
 # sp-xinput (a Linux program on a pseudo terminal) takes one command per line; the output of its terminal is dropped
-class XSink:
-    let finished = false
-    let id = nil
-    func feed(self, b):
-        if settings.debug:
-            let t = []
-            for c in b:
-                t.append(str.from_codepoint(c) if c >= 32 and c < 127 else " ")
-            log("sp-xinput: " .. t.join(""))
-
 class XView extends gui.Widget:
     let canvas = nil
     let send = nil                     # function(line)
@@ -1782,7 +1981,7 @@ desk.set_start_menu(make_start)
 desk.set_desktop_menu([entry("Terminal"), entry("Files"), entry("Notes"), "-", entry("Settings"), entry("About")])
 const TITLES = {"Minecraft": ["Game"], "Images": ["Image viewer"], "Audio": ["Audio player"], "Video": ["Video player"], "System": ["System"], "Paint": ["Paint"]}
 for item in [["Terminal", open_terminal], ["Notes", open_notes], ["Files", open_files], ["System", open_monitor], ["Paint", open_paint], ["Calendar", open_calendar], ["Calculator", open_calculator], ["Images", w => media_ui.open_image(w)], ["Audio", w => media_ui.open_audio(w)], ["Video", w => media_ui.open_video(w)],
-             ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings], ["C-OS Apps", store_open]]:
+             ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings], ["C-OS Apps", store_open], ["AI Chat", ai_open]]:
     desk.add_app(item[0], program(item[0], item[1]), TITLES[item[0]] if item[0] in TITLES else nil)
 
 func icon_opener(label):
