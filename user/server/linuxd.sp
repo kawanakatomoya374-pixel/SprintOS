@@ -8358,7 +8358,7 @@ func cosapp_run(src_pid, q):
             if mbody == nil:
                 throw error("ECOSAPPS", "the pack manifest's signature is not valid")
             let pk = cosapps.parse_pack(mbody)
-            sink.root = pk.root if pk.root != nil and pk.root != "" else "/apps/" .. id
+            sink.root = pk.root if pk.root != nil else ""        # a pack without a root is a Linux pack: its files go to / (usr/bin/..., etc/...)
             let total = len(pk.chunks)
             ipc.send(src_pid, "cosapp_progress\t" .. id .. "\t0\t" .. to_string(total))
             let pack = cosapps.install(source, dir, sink, (i, n) => ipc.send(src_pid, "cosapp_progress\t" .. id .. "\t" .. to_string(i) .. "\t" .. to_string(n)))
@@ -8375,7 +8375,7 @@ func cosapp_run(src_pid, q):
                 catch e:
                     pass
             fs.sync()
-            ipc.send(src_pid, "cosapp_done\t" .. id .. "\t" .. sink.root .. "\t" .. (pack.exec ?? "") .. "\t" .. to_string(sink.count))
+            ipc.send(src_pid, "cosapp_done\t" .. id .. "\t" .. sink.root .. "\t" .. (pack.exec ?? "") .. "\t" .. to_string(sink.count) .. "\t" .. (pack.args ?? ""))
         else:
             ipc.send(src_pid, "cosapp_err\tunknown request")
     catch e:

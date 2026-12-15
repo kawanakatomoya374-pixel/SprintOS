@@ -47,6 +47,7 @@ let lay_last = {}                 # layer id -> [visible, state, x, y, w, h] as 
 let lay_ghosts = []               # windows that were closed and fade out: {id, rect, t0}
 let lay_busy = false              # an animation is running (the frame tick stays at 20 ms)
 let icon_i = 0                    # desktop icons placed so far
+let xdisp = nil
 let programs = {}                 # the openers of the programs by their menu label
 let lay_testwin = nil
 let lay_tick = 0
@@ -898,7 +899,7 @@ func find_shell():
 func hex_of(b):
     return sslcore.hex(sslcore.from_str(b) if type(b) == "string" else b)
 
-func open_shell(ic = nil):
+func open_shell(ic = nil, first = nil):
     let p = place()
     let sh = find_shell()
     if sh == nil:
@@ -930,6 +931,8 @@ func open_shell(ic = nil):
             pty_waiting = pty_waiting.filter(x => x != ses)
         term.close()
         return true
+    if first != nil:
+        send(first .. "\n")                      # typed for the user as soon as the shell is up
     ses.frame = desk.open_window("Shell", p[0], p[1], 540, 330, term)
     ses.frame.on_close = closing
     desk.set_focus(term)                       # typing goes to the program at once
@@ -992,6 +995,53 @@ func store_say(t):
     if store != nil:
         store.status.set_text(t)
 
+const PACK_PROBES = {"gcc": "gcc --version", "java17": "java -version", "java8": "java -version", "lua": "lua -v", "tools": "git --version", "w3m": "w3m -v", "localai-runtime": "ls /usr/bin | head"}
+
+# what an installed pack remembers (written when it was installed): [root, exec, args]
+func installed_info(id):
+    try:
+        let t = disk_conn().read_file("/etc/cosapps.d/" .. id).split("\t")
+        return [t[0], t[1], t[2] if len(t) > 2 else ""]
+    catch e:
+        return nil
+
+func save_info(id, info):
+    try:
+        if not disk_conn().exists("/etc/cosapps.d"):
+            disk_conn().mkdir("/etc/cosapps.d")
+        disk_conn().write_file("/etc/cosapps.d/" .. id, info.join("\t"))
+        disk_conn().sync()
+    catch e:
+        log("cannot save the pack info: " .. to_string(e))
+
+func linux_path(p):
+    return p.slice(6, len(p)) if p.starts_with("/linux/") else p
+
+# C-OS programs start through sp-cosrun; a Linux program with a window runs on its own X server in the Linux display; the rest open a Shell
+func run_pack(id, info):
+    let ex = info[1]
+    let args = info[2].split(",") if info[2] != "" else []
+    if ex.ends_with(".c-os") and not ex.ends_with("Linux.c-os") and not ex.ends_with("Terminal.c-os") and not ex.starts_with("/linux/"):
+        cos_launch(info[0] .. "/" .. ex if not ex.starts_with("/") else ex)
+    elif ex.ends_with("Linux.c-os") and len(args) > 0:
+        let cmd = linux_path(args[0])
+        let rest = args.slice(1, len(args)).map(x => linux_path(x))
+        let script = "#!/bin/dash\nexport HOME=/root DISPLAY=:1 XDG_RUNTIME_DIR=/tmp GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1\nmkdir -p /tmp/.X11-unix /dev/shm /root\nrm -f /dev/shm/Xvfb_screen0 /tmp/.X1-lock /tmp/.X11-unix/X1\n/usr/bin/Xvfb :1 -screen 0 620x360x24 -fbdir /dev/shm -nolisten tcp -fp built-ins -extension MIT-SHM >/tmp/Xvfb.log 2>&1 &\nsleep 4\nexec " .. cmd .. " " .. rest.join(" ") .. "\n"
+        try:
+            disk_conn().write_file("/etc/xstart-pack.sh", script)
+            disk_conn().sync()
+        catch e:
+            log("cannot write the X start script: " .. to_string(e))
+            return nil
+        if xdisp != nil:
+            store_say("Close the Linux display first (one at a time)")
+        else:
+            open_xdisplay(nil, "/etc/xstart-pack.sh")
+    elif ex.ends_with("Terminal.c-os") and len(args) > 0:
+        open_shell(nil, args.map(x => linux_path(x)).join(" "))
+    else:
+        open_shell(nil, PACK_PROBES[id] if id in PACK_PROBES else "echo installed; ls /usr/bin | head -20")
+
 func store_open(ic = nil):
     if store != nil:
         desk.activate(store.frame)
@@ -1026,11 +1076,12 @@ func store_open(ic = nil):
             return nil
         let info = store.installed[a[0]]
         if info == nil:
+            info = installed_info(a[0])
+        if info == nil:
             store_say("Install " .. a[1] .. " first")
-        elif info[1].ends_with(".c-os"):
-            cos_launch(info[0] .. "/" .. info[1])
-        else:
-            store_say(a[1] .. " is a Linux program: start it from the Shell (installed in " .. info[0] .. ")")
+            return nil
+        store_say("Starting " .. a[1] .. " ...")
+        run_pack(a[0], info)
     let bar = gui.row([gui.button("Refresh", refresh), gui.button("Install", install), gui.button("Run", run)], 6, 0)
     store.frame = desk.open_window("C-OS Apps", p[0], p[1], 460, 300, gui.column([bar, list, status], 4, 4))
     func closing(f):
@@ -1069,15 +1120,17 @@ func store_message(q):
         store_say("Downloading " .. q[1] .. ": " .. q[2] .. " / " .. q[3])
     elif q[0] == "cosapp_done":
         store.busy = false
-        store.installed[q[1]] = [q[2], q[3]]
-        if q[3].ends_with(".c-os"):
+        let info = [q[2], q[3], q[5] if len(q) > 5 else ""]
+        store.installed[q[1]] = info
+        save_info(q[1], info)
+        if q[3].ends_with(".c-os") and q[2] != "" and not q[3].starts_with("/"):
             let nm = q[3].slice(0, len(q[3]) - 5)
             if not (nm in programs):
                 program(nm, cos_opener(q[2] .. "/" .. q[3]))
                 desk.add_icon(nm, 8 + 70 * (icon_i // 8), 8 + 56 * (icon_i % 8), icon_opener(nm))
                 icon_i += 1
-        if store.test_run == q[1] and q[3].ends_with(".c-os"):
-            cos_launch(q[2] .. "/" .. q[3])
+        if store.test_run == q[1]:
+            run_pack(q[1], [q[2], q[3], q[5] if len(q) > 5 else ""])
         store_say("Installed " .. q[1] .. " in " .. q[2] .. " (" .. q[4] .. " files)")
     elif q[0] == "cosapp_err":
         store.busy = false
@@ -1120,7 +1173,6 @@ func linux_message(text):
 # ---- the Linux display: an X server (Xvfb) in the Linux layer keeps its screen in a shared file; guid shows it in a window ----
 # /etc/xstart.sh starts the X server (-fbdir /dev/shm) and the programs; the window copies the screen (XWD header, then 32-bit pixels) every few frames.
 const XSCREEN = "/dev/shm/Xvfb_screen0"
-let xdisp = nil
 let glwins = []                 # the game windows (GLView)
 
 func be32(b, o):
@@ -1317,7 +1369,7 @@ func open_minecraft(ic = nil):
     ipc.send(svc, "run\t/mc\t\tHOME=/root\x1fGLSHIM_WIN=/dev/shm/glwin0\x1fPATH=/usr/bin:/bin" .. ("\x1fGLSHIM_DEBUG=1\x1fGLSHIM_BEEP=1" if settings.debug else ""))
     log("starting Minecraft")
 
-func open_xdisplay(ic = nil):
+func open_xdisplay(ic = nil, script = "/etc/xstart.sh"):
     if xdisp != nil:
         return nil
     let svc = linux_service()
@@ -1348,7 +1400,7 @@ func open_xdisplay(ic = nil):
         xdisp = nil
         return true
     xdisp.frame.on_close = closing
-    ipc.send(svc, "run\t/usr/bin/dash\t/usr/bin/dash\x1f/etc/xstart.sh\tHOME=/root\x1fPATH=/usr/bin:/bin:/usr/sbin:/sbin")
+    ipc.send(svc, "run\t/usr/bin/dash\t/usr/bin/dash\x1f" .. script .. "\tHOME=/root\x1fPATH=/usr/bin:/bin:/usr/sbin:/sbin")
     pty_waiting.append(helper)
     ipc.send(svc, "ptyrun\t24\t80\t/\t/usr/bin/sp-xinput\t/usr/bin/sp-xinput\tDISPLAY=:1\x1fPATH=/usr/bin:/bin")
     log("open Linux display")
