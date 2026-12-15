@@ -1763,17 +1763,31 @@ func virtgpu_ioctl(g, f, n, arg):
             return -ENODEV
         if size == 0:
             return 0
-        if size > 120000 or (size & 3) != 0:
+        if (size & 3) != 0:
             return -EINVAL
         let cmds = rd(g, u64(b, 8), size)
         if cmds == nil:
             return -EFAULT
         if gpu_scratch == nil:
             gpu_scratch = ipc.shm_create(131072)
-        ipc.shm_put(gpu_scratch[1], 0, cmds)
-        let r = gpu_call("gexec\t" .. to_string(ctx) .. "\t" .. to_string(gpu_scratch[0]) .. "\t" .. to_string(size))
-        if r == nil or r[0] != "ok":
-            return -EIO
+        # a stream bigger than the scratch segment is cut at command boundaries (each command header's high 16 bits = length in dwords)
+        let pos = 0
+        while pos < size:
+            let end = pos
+            while end < size:
+                let len = (u32(cmds, end) >> 16) + 1
+                if len * 4 > 120000 or end + len * 4 > size:
+                    return -EINVAL
+                if end + len * 4 - pos > 120000:
+                    break
+                end = end + len * 4
+            if end == pos:
+                return -EINVAL
+            ipc.shm_put(gpu_scratch[1], 0, cmds.slice(pos, end) if (pos > 0 or end < size) else cmds)
+            let r = gpu_call("gexec\t" .. to_string(ctx) .. "\t" .. to_string(gpu_scratch[0]) .. "\t" .. to_string(end - pos))
+            if r == nil or r[0] != "ok":
+                return -EIO
+            pos = end
         if (u32(b, 0) & 2) != 0:                    # FENCE_FD_OUT: the commands are done when we answer, so the fence is a descriptor that is readable at once (Mesa polls it)
             let fd = g.alloc_fd({kind: "eventfd", count: 1, sem: false})
             let o = copy_bytes(b, 40)
