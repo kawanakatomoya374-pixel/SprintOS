@@ -13,6 +13,7 @@ import guiplus as gp
 import proc
 import vfs
 import wm
+import shellx
 import psys
 import urtc as rtc
 import clockfmt
@@ -45,6 +46,7 @@ let lay_anim = {}                 # layer id of a window -> the animation it pla
 let lay_last = {}                 # layer id -> [visible, state, x, y, w, h] as of the last stack
 let lay_ghosts = []               # windows that were closed and fade out: {id, rect, t0}
 let lay_busy = false              # an animation is running (the frame tick stays at 20 ms)
+let icon_i = 0                    # desktop icons placed so far
 let programs = {}                 # the openers of the programs by their menu label
 let lay_testwin = nil
 let lay_tick = 0
@@ -183,7 +185,7 @@ const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
 const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
-let settings = {theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+let settings = {store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
 
 func load_settings():
     try:
@@ -195,6 +197,10 @@ func load_settings():
                 settings.wallpaper = v.wallpaper
             if "scale" in v and type(v.scale) == "int" and v.scale >= 0 and v.scale <= 4:
                 settings.scale = v.scale
+            if "storetest" in v and type(v.storetest) == "string":
+                settings.storetest = v.storetest          # a test aid: the store installs this app by itself when the catalog arrives and starts it
+            if "store" in v and type(v.store) == "string":
+                settings.store = v.store                  # the C-OS app store's address ("" = GitHub Pages; http://host:port/path/ for a mirror)
             if "tz" in v and type(v.tz) == "int" and v.tz >= -12 and v.tz <= 14:
                 settings.tz = v.tz
             if "h24" in v and type(v.h24) == "bool":
@@ -234,7 +240,7 @@ load_settings()
 
 # The desktop is drawn at W/S x H/S and shown S times larger (every pixel S x S): text, menus, icons and windows all grow by the same whole number.
 # Automatic: 2 on a screen 1200 or more pixels wide, 1 below.
-let S = settings.scale if settings.scale >= 1 else (2 if W >= 1200 else 1)
+let S = settings.scale if settings.scale >= 1 else 1          # scale 0 = automatic = 1x (the Settings window picks 2x / 3x)
 log("UI scale " .. to_string(S) .. " (logical screen " .. to_string(W // S) .. "x" .. to_string(H // S) .. ")")
 
 let desk = wm.Desktop(W // S, H // S)
@@ -363,10 +369,53 @@ func place():
 func func_log_cmd(line, out):
     log("$ " .. line .. " => " .. out.replace("\n", "|"))
 
+func term_clear(term):
+    term.clear()
+    return ""
+
+func cmd_apps():
+    let names = []
+    for k, v in programs:
+        names.append(k)
+    names.sort()
+    return "Programs (run NAME):\n" .. names.join(", ")
+
+func cmd_run(a):
+    if len(a) == 0:
+        return "usage: run PROGRAM  (see: apps)"
+    let name = a.join(" ")
+    if name in programs:
+        launch(name)
+        return "started " .. name
+    for c in cos_apps():
+        if c[0] == name:
+            cos_launch(c[1])
+            return "started " .. c[1]
+    return "run: no such program: " .. name
+
+func cmd_cosapp(a):
+    store_open()
+    return "C-OS Apps opened (the store downloads and installs signed packs)"
+
+func cmd_df():
+    let f = disk_conn().statfs()
+    let used = f.blocks - f.free_blocks
+    return "Filesystem      Blocks      Used      Free\n/dev/disk    " .. to_string(f.blocks) .. "  " .. to_string(used) .. "  " .. to_string(f.free_blocks) .. "  (4 KiB blocks)"
+
 func open_terminal(ic = nil):
     let p = place()
     let term = wm.Terminal(shell, 520, 300)
-    term.print_line("Welcome to Sprint OS - type help")
+    let shx = shellx.ShellX(shell)
+    term.shell = shx
+    shx.add("clear", (a, inp) => term_clear(term))
+    shx.add("apps", (a, inp) => cmd_apps())
+    shx.add("run", (a, inp) => cmd_run(a))
+    shx.add("cosapp", (a, inp) => cmd_cosapp(a))
+    shx.add("df", (a, inp) => cmd_df())
+    shx.add("ver", (a, inp) => "SprintOS 0.2 / Sprint " .. lang.version)
+    shx.add("lsblk", (a, inp) => cmd_df())
+    shx.add("dmesg", (a, inp) => "see the serial log")
+    term.print_line("Welcome to Sprint OS - type help (pipes, redirects, 60+ commands; apps / run NAME to start programs)")
     term.on_command = func_log_cmd
     desk.open_window("Terminal", p[0], p[1], 540, 330, term)
     log("open Terminal")
@@ -890,10 +939,156 @@ func open_shell(ic = nil):
     ipc.send(svc, "ptyrun\t" .. to_string(term.rows) .. "\t" .. to_string(term.cols) .. "\t/\t" .. sh .. "\t" .. sh .. "\x1f-i\t" .. env.join("\x1f"))
     log("open Shell: " .. sh)
 
+# C-OS programs (*.c-os, ELF with int 0x80): started through sp-cosrun, the Ring 3 compatibility layer on the Linux layer
+const COS_DIRS = ["/cos", "/usr/share/sp-test", "/usr/share/cos", "/opt/cos", "/bin", "/usr/bin"]
+const COS_RUNNERS = ["/usr/bin/sp-cosrun", "/bin/sp-cosrun"]
+
+func cos_apps():
+    let out = []
+    let seen = {}
+    let dirs = COS_DIRS + []
+    try:
+        for e in disk_conn().listdir("/apps"):
+            if e.kind == "dir":
+                dirs.append("/apps/" .. e.name)
+    catch e:
+        pass
+    for d in dirs:
+        try:
+            for e in disk_conn().listdir(d):
+                if e.kind != "dir" and e.name.ends_with(".c-os") and not (e.name in seen):
+                    seen[e.name] = true
+                    out.append([e.name.slice(0, len(e.name) - 5), d .. "/" .. e.name])
+        catch e:
+            pass
+    out.sort((a, b) => a[0] < b[0])
+    return out
+
+func cos_launch(path):
+    let runner = nil
+    for r in COS_RUNNERS:
+        try:
+            if disk_conn().exists(r):
+                runner = r
+                break
+        catch e:
+            pass
+    if runner == nil:
+        log("C-OS program " .. path .. ": no sp-cosrun on the disk")
+        return nil
+    let svc = linux_service()
+    if svc == nil:
+        log("C-OS program " .. path .. ": the Linux layer did not start")
+        return nil
+    ipc.send(svc, "run\t" .. runner .. "\t" .. runner .. "\x1f" .. path .. "\tHOME=/root\x1fPATH=/usr/bin:/bin:/usr/sbin:/sbin")
+    log("start C-OS program " .. path)
+
+func cos_opener(path):
+    return a => cos_launch(path)
+
+# the C-OS app store: the Linux layer (it owns the network) downloads the signed catalog and the packs; C-OS programs land in /apps/<id> and are started through sp-cosrun
+let store = nil
+func store_say(t):
+    if store != nil:
+        store.status.set_text(t)
+
+func store_open(ic = nil):
+    if store != nil:
+        desk.activate(store.frame)
+        return nil
+    let p = place()
+    let list = gui.listbox([], nil, 12)
+    let status = gui.label("Press Refresh to read the catalog")
+    store = {list: list, status: status, apps: [], frame: nil, busy: false, installed: {}}
+    func refresh(b):
+        let svc = linux_service()
+        if svc == nil:
+            store_say("The Linux layer did not start")
+            return nil
+        store_say("Reading the catalog ...")
+        ipc.send(svc, "cosapp\tlist\t" .. settings.store)
+    func chosen():
+        let i = list.selected
+        if i < 0 or i >= len(store.apps):
+            return nil
+        return store.apps[i]
+    func install(b):
+        let a = chosen()
+        if a == nil or store.busy:
+            return nil
+        let svc = linux_service()
+        store.busy = true
+        store_say("Installing " .. a[1] .. " (the Linux layer is busy meanwhile) ...")
+        ipc.send(svc, "cosapp\tinstall\t" .. settings.store .. "\t" .. a[0])
+    func run(b):
+        let a = chosen()
+        if a == nil:
+            return nil
+        let info = store.installed[a[0]]
+        if info == nil:
+            store_say("Install " .. a[1] .. " first")
+        elif info[1].ends_with(".c-os"):
+            cos_launch(info[0] .. "/" .. info[1])
+        else:
+            store_say(a[1] .. " is a Linux program: start it from the Shell (installed in " .. info[0] .. ")")
+    let bar = gui.row([gui.button("Refresh", refresh), gui.button("Install", install), gui.button("Run", run)], 6, 0)
+    store.frame = desk.open_window("C-OS Apps", p[0], p[1], 460, 300, gui.column([bar, list, status], 4, 4))
+    func closing(f):
+        store = nil
+        return true
+    store.frame.on_close = closing
+    refresh(nil)
+    log("open C-OS Apps")
+
+func mib(n):
+    return to_string(n // 1048576) .. " MiB" if n >= 1048576 else to_string(n // 1024) .. " KiB"
+
+func store_message(q):
+    if store == nil:
+        return nil
+    if q[0] == "cosapp_list":
+        store.apps = []
+        let items = []
+        if len(q) > 1 and q[1] != "":
+            for line in q[1].split("\n"):
+                let f = line.split("|")
+                store.apps.append(f)
+                items.append(f[1] .. "  " .. f[2] .. "   " .. mib(to_int(f[3])))
+        store.list.items = items
+        store.list.selected = -1
+        store.list.dirty()
+        store_say(to_string(len(items)) .. " apps (signed catalog verified)")
+        if settings.storetest != "":
+            let tid = settings.storetest
+            settings.storetest = ""
+            store.test_run = tid
+            store.busy = true
+            store_say("Installing " .. tid .. " ...")
+            ipc.send(linux_pid, "cosapp\tinstall\t" .. settings.store .. "\t" .. tid)
+    elif q[0] == "cosapp_progress":
+        store_say("Downloading " .. q[1] .. ": " .. q[2] .. " / " .. q[3])
+    elif q[0] == "cosapp_done":
+        store.busy = false
+        store.installed[q[1]] = [q[2], q[3]]
+        if q[3].ends_with(".c-os"):
+            let nm = q[3].slice(0, len(q[3]) - 5)
+            if not (nm in programs):
+                program(nm, cos_opener(q[2] .. "/" .. q[3]))
+                desk.add_icon(nm, 8 + 70 * (icon_i // 8), 8 + 56 * (icon_i % 8), icon_opener(nm))
+                icon_i += 1
+        if store.test_run == q[1] and q[3].ends_with(".c-os"):
+            cos_launch(q[2] .. "/" .. q[3])
+        store_say("Installed " .. q[1] .. " in " .. q[2] .. " (" .. q[4] .. " files)")
+    elif q[0] == "cosapp_err":
+        store.busy = false
+        store_say("Error: " .. (q[1] if len(q) > 1 else "?"))
+
 # messages from the Linux layer
 func linux_message(text):
     let q = text.split("\t")
-    if q[0] == "shmseg":
+    if q[0].starts_with("cosapp_"):
+        store_message(q)
+    elif q[0] == "shmseg":
         xdisplay_message(q)
     elif q[0] == "ok" and len(q) > 2:
         if len(pty_waiting) > 0:
@@ -1506,6 +1701,14 @@ func open_search(ic = nil):
     log("open Search")
 
 # the Start menu is built each time it opens (the Recent list changes)
+func cos_menu():
+    let es = []
+    for a in cos_apps():
+        es.append([a[0], cos_opener(a[1])])
+    if len(es) == 0:
+        return [["(no C-OS programs found)", nil]]
+    return es
+
 func make_start(d):
     let rec = []
     for r in recent:
@@ -1514,6 +1717,7 @@ func make_start(d):
         rec = [["(none yet)", nil]]
     return [["Accessories", [entry("Terminal"), entry("Files"), entry("Notes"), entry("Paint"), entry("Calendar"), entry("Calculator"), entry("Explorer"), entry("Demo"), entry("Shell")]],
             ["System", [entry("System"), entry("Settings"), entry("About")]],
+            ["C-OS Apps", [["Store ...", a => store_open()], "-"] + cos_menu()],
             ["Recent", rec],
             "-",
             ["Search...", a => open_search()],
@@ -1526,19 +1730,28 @@ desk.set_start_menu(make_start)
 desk.set_desktop_menu([entry("Terminal"), entry("Files"), entry("Notes"), "-", entry("Settings"), entry("About")])
 const TITLES = {"Minecraft": ["Game"], "Images": ["Image viewer"], "Audio": ["Audio player"], "Video": ["Video player"], "System": ["System"], "Paint": ["Paint"]}
 for item in [["Terminal", open_terminal], ["Notes", open_notes], ["Files", open_files], ["System", open_monitor], ["Paint", open_paint], ["Calendar", open_calendar], ["Calculator", open_calculator], ["Images", w => media_ui.open_image(w)], ["Audio", w => media_ui.open_audio(w)], ["Video", w => media_ui.open_video(w)],
-             ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings]]:
+             ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings], ["C-OS Apps", store_open]]:
     desk.add_app(item[0], program(item[0], item[1]), TITLES[item[0]] if item[0] in TITLES else nil)
 
 func icon_opener(label):
     return ic => launch(label)
 
 # Windows-style desktop: the programs as icons down the left edge (double click starts one)
-let icon_i = 0
-for item in ["Terminal", "Files", "Notes", "Paint", "Calculator", "Calendar", "Settings", "System", "Explorer", "Images", "Audio", "Video"]:
+for item in ["Terminal", "Files", "Notes", "Paint", "Calculator", "Calendar", "Settings", "C-OS Apps", "System", "Explorer", "Images", "Audio", "Video"]:
     let per = (desk.height - 38) // 56
     if per < 1:
         per = 1
     desk.add_icon(item, 8 + (icon_i // per) * 70, 8 + (icon_i % per) * 56, icon_opener(item))
+    icon_i += 1
+# the C-OS programs found on the disk: registered like the others (Start menu, recent list) and put on the desktop too
+for a in cos_apps():
+    if a[0] == "sp-cosrun":
+        continue
+    program(a[0], cos_opener(a[1]))
+    let per2 = (desk.height - 38) // 56
+    if per2 < 1:
+        per2 = 1
+    desk.add_icon(a[0], 8 + (icon_i // per2) * 70, 8 + (icon_i % per2) * 56, icon_opener(a[0]))
     icon_i += 1
 apply_settings()
 

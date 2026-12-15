@@ -15,6 +15,8 @@ import psys
 import fsclient
 import sslcore
 import netstack
+import sprintssl
+import cosapps
 import typed
 import urtc
 import gdev
@@ -8237,11 +8239,159 @@ func measure_fs():
     log("fs.read_into 256 KiB: " .. to_string((psys.ms() - tr4) * 1000 // 10) .. " us, bytes " .. to_string(tot))
     log("fs.read_bytes 4 KiB: " .. to_string((psys.ms() - tr3) * 1000 // 10) .. " us")
 
+# ================= the C-OS app store (github.com/kawanakatomoya374-pixel/C-OS-APPS) =================
+# The desktop asks ("cosapp\tlist\t<base>" / "cosapp\tinstall\t<base>\t<id>"); this server owns the TCP/IP stack, so it downloads: the signed catalog and pack manifest
+# (ECDSA release key), every chunk's SHA-256 and size are checked by the cosapps library, the files are written below /apps/<id> (C-OS programs) or the pack's own
+# root, with the links and the executable bits. <base> is https://host/path/ (TLS, checked against /etc/ssl/certs/ca-certificates.crt) or http://host:port/path/
+# (plain, for a mirror on the local network: the signatures and hashes protect the contents all the same). The server is busy during a download.
+const COSAPP_DEFAULT = "https://kawanakatomoya374-pixel.github.io/C-OS-APPS/"
+
+class PlainSource:
+    let host = ""
+    let port = 80
+    let base = "/"
+    func init(self, host, port, base):
+        self.host = host
+        self.port = port
+        self.base = base
+    func get(self, path):
+        let st = net.st
+        let ip = st.resolve(self.host)
+        if ip == nil or ip == 0:
+            return nil
+        let c = st.tcp_connect(ip, self.port, 8000)
+        if c == nil:
+            return nil
+        st.tcp_send(c, sslcore.from_str("GET " .. self.base .. path .. " HTTP/1.0\r\nHost: " .. self.host .. "\r\nConnection: close\r\n\r\n").to_array())
+        st.tcp_flush(c, 10000)
+        let buf = []
+        while true:
+            let p = st.tcp_recv(c, 65536, 15000)
+            if p == nil or len(p) == 0:
+                break
+            buf.extend(p)
+        st.tcp_close(c)
+        let b = typed.u8(buf)
+        let hdr_end = -1
+        for i in range(len(buf) - 3):
+            if buf[i] == 13 and buf[i + 1] == 10 and buf[i + 2] == 13 and buf[i + 3] == 10:
+                hdr_end = i + 4
+                break
+        if hdr_end < 0:
+            return nil
+        let head = sslcore.to_str(b.slice(0, hdr_end))
+        if not head.starts_with("HTTP/1.") or head.slice(9, 12) != "200":
+            return nil
+        return b.slice(hdr_end, len(buf))
+
+class TlsSource:
+    let inner = nil
+    func init(self, host, base):
+        let st = net.st
+        let pem = nil
+        let roots = []
+        try:
+            roots = sprintssl.load_roots(sslcore.to_str(fs.read_bytes("/etc/ssl/certs/ca-certificates.crt")))
+        catch e:
+            roots = []
+        if len(roots) == 0:
+            throw error("ECOSAPPS", "no CA bundle at /etc/ssl/certs/ca-certificates.crt")
+        let now = nil
+        try:
+            now = sprintssl.unix_time(urtc.now())
+        catch e:
+            now = nil
+        self.inner = cosapps.HttpsSource(host, base, () => cosapp_transport(host), roots, now)
+    func get(self, path):
+        return self.inner.get(path)
+
+func cosapp_transport(host):
+    let st = net.st
+    let ip = st.resolve(host)
+    if ip == nil or ip == 0:
+        throw error("ECOSAPPS", "cannot resolve " .. host)
+    let c = st.tcp_connect(ip, 443, 8000)
+    if c == nil:
+        throw error("ECOSAPPS", "cannot connect to " .. host)
+    return sprintssl.TcpTransport(st, c)
+
+func cosapp_source(base):
+    if base == "" or base == nil:
+        base = COSAPP_DEFAULT
+    let https = base.starts_with("https://")
+    let rest = base.slice(8 if https else 7, len(base))
+    let slash = rest.find("/")
+    let hostport = rest.slice(0, slash) if slash >= 0 else rest
+    let path = rest.slice(slash, len(rest)) if slash >= 0 else "/"
+    if https:
+        return TlsSource(hostport, path)
+    let colon = hostport.find(":")
+    if colon >= 0:
+        return PlainSource(hostport.slice(0, colon), to_int(hostport.slice(colon + 1, len(hostport))), path)
+    return PlainSource(hostport, 80, path)
+
+func cosapp_run(src_pid, q):
+    if not net_up():
+        ipc.send(src_pid, "cosapp_err\tthe network is not available")
+        return nil
+    net.link.sync_wait = true
+    net.st.async_mode = false
+    try:
+        log("cosapp " .. q[1] .. " " .. (q[2] if len(q) > 2 else ""))
+        let source = cosapp_source(q[2] if len(q) > 2 else "")
+        if q[1] == "list":
+            let apps = cosapps.catalog(source)
+            log("cosapp: catalog verified, " .. to_string(len(apps)) .. " apps")
+            let lines = []
+            for a in apps:
+                lines.append(a.id .. "|" .. a.title .. "|" .. a.version .. "|" .. to_string(a.download) .. "|" .. to_string(a.installed))
+            ipc.send(src_pid, "cosapp_list\t" .. lines.join("\n"))
+        elif q[1] == "install":
+            let id = q[3]
+            let dir = "firefox" if id == "firefox" else "apps/" .. id
+            let sink = cosapps.BackendSink(fs, "")
+            # the pack's root (from its manifest) decides where the files go: look at it first
+            let mtext = source.get(dir .. "/linuxpack.manifest")
+            if mtext == nil:
+                throw error("ECOSAPPS", "no such app: " .. id)
+            let mbody = cosapps.verify(mtext)
+            if mbody == nil:
+                throw error("ECOSAPPS", "the pack manifest's signature is not valid")
+            let pk = cosapps.parse_pack(mbody)
+            sink.root = pk.root if pk.root != nil and pk.root != "" else "/apps/" .. id
+            let total = len(pk.chunks)
+            ipc.send(src_pid, "cosapp_progress\t" .. id .. "\t0\t" .. to_string(total))
+            let pack = cosapps.install(source, dir, sink, (i, n) => ipc.send(src_pid, "cosapp_progress\t" .. id .. "\t" .. to_string(i) .. "\t" .. to_string(n)))
+            for p in sink.links:
+                try:
+                    let lp = sink.root .. "/" .. p
+                    if not fs.exists(lp):
+                        fs.symlink(sink.links[p], lp)
+                catch e:
+                    pass
+            for p in sink.exec:
+                try:
+                    fs.chmod(sink.root .. "/" .. p, 493)
+                catch e:
+                    pass
+            fs.sync()
+            ipc.send(src_pid, "cosapp_done\t" .. id .. "\t" .. sink.root .. "\t" .. (pack.exec ?? "") .. "\t" .. to_string(sink.count))
+        else:
+            ipc.send(src_pid, "cosapp_err\tunknown request")
+    catch e:
+        log("cosapp failed: " .. to_string(e))
+        ipc.send(src_pid, "cosapp_err\t" .. to_string(e))
+    net.link.sync_wait = false
+    net.st.async_mode = true
+
 func serve_request(src, text):
     if aud_srv != nil and src == aud_srv:
         audio_reply()
         return true
     let q = text.split("\t")
+    if q[0] == "cosapp":
+        cosapp_run(src, q)
+        return true
     if q[0] == "run":
         let argv = q[2].split("\x1f") if len(q) > 2 and q[2] != "" else [q[1]]
         let envp = q[3].split("\x1f") if len(q) > 3 and q[3] != "" else []
