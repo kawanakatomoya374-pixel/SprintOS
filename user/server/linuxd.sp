@@ -1819,9 +1819,12 @@ func sys_brk(g, a):
         g.brk_end = top
         vm_remove(g, g.heap_start & ~4095, g.brk_end)
         vm_add(g, g.heap_start & ~4095, g.brk_end, 6, "[heap]")
-    elif top < g.brk_end and want >= g.brk - (256 << 20):
-        # (the program keeps what it wrote below the new break; pages above it go)
-        pass
+    elif top < g.brk_end and want >= g.brk - (256 << 20) and want >= g.heap_start:
+        # the pages above the new break go, as in Linux: a program that grows the heap again gets ZERO pages. (This used to keep them: glibc's calloc does not clear
+        # memory it has just taken from the heap because it knows that it is zero, so a calloc'd array after trim + grow held what an old object had left in it.)
+        lx.unmap(g.pid, top, g.brk_end - top)
+        vm_remove(g, top, g.brk_end)
+        g.brk_end = top
     g.brk = want
     return g.brk
 
