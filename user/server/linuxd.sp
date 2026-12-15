@@ -3298,8 +3298,9 @@ func sys_sysinfo(g, a):
     for i in range(112):
         b.append(0)
     put64(b, 0, psys.ms() // 1000)
-    put64(b, 32, 256 << 20)
-    put64(b, 40, 128 << 20)
+    let mi = gdev.mem_info()
+    put64(b, 32, mi[0])
+    put64(b, 40, mi[1])
     put32(b, 104, 1)
     return wr(g, a[0], sslcore.concat([b]))
 
@@ -5515,7 +5516,10 @@ func proc_text(g, path):
     if path == "/proc/cpuinfo":
         return "processor\t: 0\nvendor_id\t: SprintOS\ncpu family\t: 6\nmodel\t\t: 1\nmodel name\t: SprintOS virtual CPU\ncpu MHz\t\t: 2000.000\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: 1\ncore id\t\t: 0\ncpu cores\t: 1\nflags\t\t: fpu tsc msr pae cx8 apic sep cmov pat mmx fxsr sse sse2 syscall nx lm\nbogomips\t: 4000.00\nclflush size\t: 64\naddress sizes\t: 40 bits physical, 48 bits virtual\n\n"
     if path == "/proc/meminfo":
-        return "MemTotal:       262144 kB\nMemFree:        131072 kB\nMemAvailable:   131072 kB\nBuffers:            0 kB\nCached:         16384 kB\nSwapTotal:          0 kB\nSwapFree:           0 kB\n"
+        let mi = gdev.mem_info()                      # [total, free] bytes of the machine (so programs such as the local AI size their memory use by the truth)
+        let tot = to_string(mi[0] // 1024)
+        let fr = to_string(mi[1] // 1024)
+        return "MemTotal:       " .. tot .. " kB\nMemFree:        " .. fr .. " kB\nMemAvailable:   " .. fr .. " kB\nBuffers:            0 kB\nCached:         16384 kB\nSwapTotal:          0 kB\nSwapFree:           0 kB\n"
     if path == "/proc/version":
         return "Linux version 6.1.0-sprintos (sprint@sprintos) (Sprint) #1 SMP SprintOS\n"
     if path == "/proc/uptime":
@@ -8460,6 +8464,137 @@ func ai_post(base, key, body):
     let head = sslcore.to_str(b.slice(0, he))
     return {status: to_int(head.slice(9, 12)), body: b.slice(he, len(buf))}
 
+# ---- local models: "ai\tpull\t<url>\t<dest>\t<bytes>" downloads a model file (GGUF) of the AI chat: http(s), redirects are followed (Hugging Face sends the file from a CDN), the file grows as
+# <dest>.part (a restart continues where it stopped, with a Range request), and "ai_pull\t<done>\t<total>" tells the desktop how far it is; "ai_pulled\t<dest>\t<bytes>" ends it. The hash is checked
+# afterwards by the Linux program `sp-ai --verify` (native speed). The server is busy meanwhile, as in a store download.
+class PlainConn:
+    let st = nil
+    let c = nil
+    func init(self, st, c):
+        self.st = st
+        self.c = c
+    func write(self, b):
+        self.st.tcp_send(self.c, b.to_array())
+        self.st.tcp_flush(self.c, 10000)
+    func read(self, max, ms):
+        let p = self.st.tcp_recv(self.c, max, ms)
+        if p == nil:
+            return nil
+        return typed.u8(p)
+    func close(self):
+        self.st.tcp_close(self.c)
+
+func ai_open_conn(u):
+    let st = net.st
+    let ip = st.resolve(u.host)
+    if ip == nil or ip == 0:
+        throw error("EAI", "cannot resolve " .. u.host)
+    let c = st.tcp_connect(ip, u.port, 10000)
+    if c == nil:
+        throw error("EAI", "cannot connect to " .. u.host)
+    if not u.https:
+        return PlainConn(st, c)
+    let roots = []
+    try:
+        roots = sprintssl.load_roots(sslcore.to_str(fs.read_bytes("/etc/ssl/certs/ca-certificates.crt")))
+    catch e:
+        roots = []
+    if len(roots) == 0:
+        st.tcp_close(c)
+        throw error("EAI", "no CA bundle at /etc/ssl/certs/ca-certificates.crt")
+    let now = nil
+    try:
+        now = sprintssl.unix_time(urtc.now())
+    catch e:
+        now = nil
+    return sprintssl.connect(sprintssl.TcpTransport(st, c), u.host, roots, now)
+
+func ai_pull(src_pid, q):
+    if not net_up():
+        ipc.send(src_pid, "ai_pull_err\tthe network is not available")
+        return nil
+    net.link.sync_wait = true
+    net.st.async_mode = false
+    let conn = nil
+    try:
+        let url = q[2]
+        let dest = q[3]
+        let part = dest .. ".part"
+        let want = to_int(q[4]) if len(q) > 4 else 0
+        let have = 0
+        try:
+            have = fs.stat(part).size
+        catch e:
+            have = 0
+        if want > 0 and have > want:
+            have = 0
+        for hop in range(6):
+            let u = ai_split(url)
+            let target = u.path
+            if target == "":
+                target = "/"
+            conn = ai_open_conn(u)
+            let hdrs = ["Range: bytes=" .. to_string(have) .. "-"] if have > 0 else []
+            let r = sprintssl.http_start(conn, u.host, "GET", target, hdrs, nil, 30000)
+            if r.status >= 300 and r.status < 400 and r.headers["location"] != nil:
+                let loc = r.headers["location"]
+                if loc.starts_with("/"):
+                    loc = (("https://" if u.https else "http://") .. u.host .. loc)
+                url = loc
+                try:
+                    conn.close()
+                catch e:
+                    pass
+                conn = nil
+                continue
+            if r.status != 200 and r.status != 206:
+                throw error("EAI", "HTTP " .. to_string(r.status) .. " for the model file")
+            if r.status == 200:
+                have = 0                                         # the server ignored the Range request: from the start
+            let total = have + to_int(r.headers["content-length"] ?? "0")
+            if want > 0:
+                total = want
+            let off = have
+            let first = (have == 0)
+            let last_report = off
+            let body = r.rest
+            while true:
+                if len(body) > 0:
+                    fs.write_bytes(part, body, off, first)
+                    first = false
+                    off += len(body)
+                    if off - last_report >= 4194304:
+                        last_report = off
+                        ipc.send(src_pid, "ai_pull\t" .. to_string(off) .. "\t" .. to_string(total))
+                if total > 0 and off >= total:
+                    break
+                body = conn.read(262144, 60000)
+                if body == nil or len(body) == 0:
+                    break
+            conn.close()
+            conn = nil
+            if total > 0 and off < total:
+                throw error("EAI", "the download stopped at " .. to_string(off // 1048576) .. " MiB of " .. to_string(total // 1048576) .. " (press Download again to continue)")
+            if fs.exists(dest):
+                fs.unlink(dest)
+            fs.rename(part, dest)
+            fs.sync()
+            ipc.send(src_pid, "ai_pulled\t" .. dest .. "\t" .. to_string(off))
+            net.link.sync_wait = false
+            net.st.async_mode = true
+            return nil
+        throw error("EAI", "too many redirects")
+    catch e:
+        log("ai pull failed: " .. to_string(e))
+        if conn != nil:
+            try:
+                conn.close()
+            catch e2:
+                pass
+        ipc.send(src_pid, "ai_pull_err\t" .. to_string(e))
+    net.link.sync_wait = false
+    net.st.async_mode = true
+
 func ai_run(src_pid, q):
     if not net_up():
         ipc.send(src_pid, "ai_err\tthe network is not available")
@@ -8485,6 +8620,9 @@ func serve_request(src, text):
     let q = text.split("\t")
     if q[0] == "cosapp":
         cosapp_run(src, q)
+        return true
+    if q[0] == "ai" and len(q) > 1 and q[1] == "pull":
+        ai_pull(src, q)
         return true
     if q[0] == "ai":
         ai_run(src, q)

@@ -15,6 +15,7 @@ import vfs
 import wm
 import shellx
 import chatui
+import aimodels
 import psys
 import urtc as rtc
 import clockfmt
@@ -187,7 +188,7 @@ const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
 const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
-let settings = {ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
 
 func load_settings():
     try:
@@ -204,6 +205,14 @@ func load_settings():
             for k in ["ai_base", "ai_model", "ai_key", "ai_local", "aitest"]:
                 if k in v and type(v[k]) == "string":
                     settings[k] = v[k]
+            if "ai_think" in v and type(v.ai_think) == "int" and v.ai_think >= 0 and v.ai_think <= 3:
+                settings.ai_think = v.ai_think
+            if "ai_lmodel" in v and type(v.ai_lmodel) == "string":
+                settings.ai_lmodel = v.ai_lmodel
+            if "ai_ctx" in v and type(v.ai_ctx) == "int" and v.ai_ctx >= 2048 and v.ai_ctx <= 65536:
+                settings.ai_ctx = v.ai_ctx
+            if "ai_npred" in v and type(v.ai_npred) == "int" and v.ai_npred >= 16 and v.ai_npred <= 8192:
+                settings.ai_npred = v.ai_npred
             if "ai_engine" in v and (v.ai_engine == "api" or v.ai_engine == "local"):
                 settings.ai_engine = v.ai_engine
             if "store" in v and type(v.store) == "string":
@@ -1156,7 +1165,6 @@ class XSink:
 # POSTs /etc/ai.req, see linuxd ai_run) and "local" (a command of the Linux layer, by default llama.cpp's llama-cli, reads /etc/ai.prompt and writes /etc/ai.out).
 const AI_BASE = "https://api.groq.com/openai/v1"
 const AI_MODEL = "openai/gpt-oss-20b"
-const AI_LOCAL = "/opt/ai/bin/llama-cli -m /opt/ai/model.gguf -no-cnv --no-display-prompt -n 400 -f /etc/ai.prompt"
 const AI_SYSTEM = "You are a friendly assistant inside SprintOS. Answer briefly and clearly, in the language of the question."
 let chat = nil
 
@@ -1204,7 +1212,12 @@ func ai_send(v, text):
         ai_local_start(svc)
         return nil
     let msgs = [{role: "system", content: AI_SYSTEM}] + chat.msgs
-    let req = {model: settings.ai_model if settings.ai_model != "" else AI_MODEL, messages: msgs, max_tokens: 1024}
+    let mname = settings.ai_model if settings.ai_model != "" else AI_MODEL
+    let req = {model: mname, messages: msgs, max_tokens: 1024 + 1024 * settings.ai_think}
+    if mname.find("gpt-oss") >= 0:
+        req.reasoning_effort = ["low", "low", "medium", "high"][settings.ai_think]
+    elif mname.find("qwen3") >= 0:
+        req.reasoning_effort = "none" if settings.ai_think == 0 else "default"
     try:
         disk_conn().write_file("/etc/ai.req", json.stringify(req))
     catch e:
@@ -1213,47 +1226,312 @@ func ai_send(v, text):
         return nil
     ipc.send(svc, "ai\tchat\t" .. (settings.ai_base if settings.ai_base != "" else AI_BASE) .. "\t" .. settings.ai_key)
 
-func ai_local_start(svc):
+const AI_DIR = "/opt/ai"
+const CTX_CHOICES = [8192, 16384, 32768, 65536]
+
+func last_part(s, sep):
+    let parts = s.split(sep)
+    return parts[len(parts) - 1]
+
+func ai_model(id):
+    for m in aimodels.MODELS:
+        if m[0] == id:
+            return m
+    return nil
+
+func ai_model_path(m):
+    return AI_DIR .. "/models/" .. last_part(m[4], "/")
+
+func ai_installed(m):
     try:
-        disk_conn().write_file("/etc/ai.prompt", ai_local_prompt())
-        disk_conn().write_file("/etc/ai.out", "")
+        return disk_conn().stat(ai_model_path(m)).size == m[5]
+    catch e:
+        return false
+
+func ai_mkdirs():
+    for d in [AI_DIR, AI_DIR .. "/models"]:
+        try:
+            disk_conn().mkdir(d)
+        catch e:
+            pass
+
+# the prompt of a model: its own chat template around the conversation; [text, stop text]
+func ai_build_prompt(tmpl, msgs):
+    let sys = AI_SYSTEM
+    let t = ""
+    if tmpl == "chatml" or tmpl == "qwen3":
+        t = "<|im_start|>system\n" .. sys .. "<|im_end|>\n"
+        for m in msgs:
+            t = t .. "<|im_start|>" .. m.role .. "\n" .. m.content .. "<|im_end|>\n"
+        t = t .. "<|im_start|>assistant\n" .. ("<think>\n\n</think>\n\n" if tmpl == "qwen3" and settings.ai_think == 0 else "")
+        return [t, "<|im_end|>"]
+    if tmpl == "llama3":
+        t = "<|start_header_id|>system<|end_header_id|>\n\n" .. sys .. "<|eot_id|>"
+        for m in msgs:
+            t = t .. "<|start_header_id|>" .. m.role .. "<|end_header_id|>\n\n" .. m.content .. "<|eot_id|>"
+        return [t .. "<|start_header_id|>assistant<|end_header_id|>\n\n", "<|eot_id|>"]
+    if tmpl == "gemma":
+        let first = true
+        for m in msgs:
+            t = t .. "<start_of_turn>" .. ("user" if m.role == "user" else "model") .. "\n" .. ((sys .. "\n\n") if first and m.role == "user" else "") .. m.content .. "<end_of_turn>\n"
+            first = false
+        return [t .. "<start_of_turn>model\n", "<end_of_turn>"]
+    if tmpl == "bitnet":
+        t = "System: " .. sys .. "<|eot_id|>"
+        for m in msgs:
+            t = t .. ("User: " if m.role == "user" else "Assistant: ") .. m.content .. "<|eot_id|>"
+        return [t .. "Assistant: ", "<|eot_id|>"]
+    if tmpl == "falcon3":
+        t = "<|system|>\n" .. sys .. "\n"
+        for m in msgs:
+            t = t .. ("<|user|>\n" if m.role == "user" else "<|assistant|>\n") .. m.content .. "\n"
+        return [t .. "<|assistant|>\n", "<|endoftext|>"]
+    t = sys .. "\n\n"
+    for m in msgs:
+        t = t .. ("User: " if m.role == "user" else "Assistant: ") .. m.content .. "\n"
+    return [t .. "Assistant:", "\nUser:"]
+
+# the oldest messages go first when the conversation is longer than the context can hold (about two characters per token)
+func ai_fit_msgs(ctx):
+    let limit = ctx * 2 - 800
+    let total = 0
+    let keep = []
+    let i = len(chat.msgs) - 1
+    while i >= 0:
+        total += len(chat.msgs[i].content) + 24
+        if total > limit and len(keep) > 0:
+            break
+        keep.insert(0, chat.msgs[i])
+        i -= 1
+    return keep
+
+func ai_local_start(svc):
+    let sh = find_shell()
+    let custom = settings.ai_local != ""
+    let m = ai_model(settings.ai_lmodel)
+    if not custom and (m == nil or not ai_installed(m)):
+        ai_idle()
+        ai_say("Choose a local model first: Settings > Local models ...")
+        ai_models_open(nil)
+        return nil
+    let env = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/ai/bin", "HOME=/root", "LANG=C.UTF-8", "LD_LIBRARY_PATH=/opt/ai/bin"]
+    let ses = {n: -1, queue: [], term: XSink(), frame: nil, last: "", sink: true}
+    ses.done = ai_local_done
+    chat.ses = ses
+    ai_mkdirs()
+    if custom:
+        try:
+            disk_conn().write_file("/etc/ai.prompt", ai_local_prompt())
+            disk_conn().write_file("/etc/ai.out", "")
+        catch e:
+            ai_idle()
+            ai_say("Cannot write the prompt: " .. e.message)
+            return nil
+        if sh == nil:
+            ai_idle()
+            ai_say("No Linux shell on the disk (install a Linux pack from C-OS Apps)")
+            return nil
+        chat.out = "/etc/ai.out"
+        pty_waiting.append(ses)
+        ipc.send(svc, "ptyrun\t24\t80\t/\t" .. sh .. "\t" .. sh .. "\x1f-c\x1f" .. settings.ai_local .. " > /etc/ai.out 2>/etc/ai.err\t" .. env.join("\x1f"))
+        return nil
+    let ctx = settings.ai_ctx
+    let pr = ai_build_prompt(m[7], ai_fit_msgs(ctx))
+    try:
+        disk_conn().write_file(AI_DIR .. "/prompt.txt", pr[0])
     catch e:
         ai_idle()
         ai_say("Cannot write the prompt: " .. e.message)
         return nil
-    let sh = find_shell()
-    if sh == nil:
-        ai_idle()
-        ai_say("No Linux shell on the disk (install a Linux pack from C-OS Apps)")
-        return nil
-    let cmd = settings.ai_local if settings.ai_local != "" else AI_LOCAL
-    let ses = {n: -1, queue: [], term: XSink(), frame: nil, last: "", sink: true}
-    ses.done = ai_local_done
+    chat.out = AI_DIR .. "/out.txt"
+    chat.model = m
     pty_waiting.append(ses)
-    chat.ses = ses
-    let env = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/ai/bin", "HOME=/root", "LANG=C.UTF-8", "LD_LIBRARY_PATH=/opt/ai/bin"]
-    ipc.send(svc, "ptyrun\t24\t80\t/\t" .. sh .. "\t" .. sh .. "\x1f-c\x1f" .. cmd .. " > /etc/ai.out 2>/etc/ai.err\t" .. env.join("\x1f"))
+    let npred = settings.ai_npred * (1 if (m[7] != "qwen3" or settings.ai_think == 0) else [1, 2, 4, 8][settings.ai_think])        # thinking models need room for their thoughts
+    ipc.send(svc, "ptyrun\t24\t80\t/\t" .. AI_DIR .. "/bin/sp-ai\t" .. AI_DIR .. "/bin/sp-ai\x1f" .. ai_model_path(m) .. "\x1f" .. AI_DIR .. "/prompt.txt\x1f" .. chat.out .. "\x1f" .. to_string(ctx) .. "\x1f" .. to_string(npred) .. "\x1f" .. pr[1] .. "\t" .. env.join("\x1f"))
+
+# what the model wrote, without llama.cpp's own lines
+func ai_clean(raw):
+    let keep = []
+    for l in raw.split("\n"):
+        if l.starts_with("llama_completion:") or l.starts_with("llama_perf") or l.starts_with("[sp-ai]"):
+            continue
+        keep.append(l)
+    let t = keep.join("\n").replace("[end of text]", "")
+    let e = t.find("</think>")
+    if e >= 0:
+        t = t.slice(e + 8, len(t))                       # the thoughts stay hidden
+    return t.trim()
 
 func ai_local_done():
     if chat == nil:
         return nil
     let out = ""
     try:
-        out = disk_conn().read_file("/etc/ai.out").trim()
+        out = ai_clean(disk_conn().read_file(chat.out))
     catch e:
         out = ""
     ai_idle()
     if out == "":
-        let err = ""
+        let why = ""
         try:
-            err = disk_conn().read_file("/etc/ai.err").trim()
+            let lg = disk_conn().read_file(chat.out .. ".log") if chat.out != "/etc/ai.out" else disk_conn().read_file("/etc/ai.err")
+            let ls = lg.trim().split("\n")
+            why = ls[len(ls) - 1]
+            for l in ls:
+                if l.find("error") >= 0 or l.find("not enough") >= 0:
+                    why = l
         catch e:
-            err = ""
-        ai_say("The local model gave no answer" .. (": " .. err.slice(0, 120) if err != "" else " (is llama.cpp and /opt/ai/model.gguf installed?)"))
+            why = ""
+        ai_say("The local model gave no answer" .. (": " .. why.slice(0, 140) if why != "" else " (is /opt/ai/bin/sp-ai installed?)"))
         return nil
     chat.msgs.append({role: "assistant", content: out})
     ai_show("AI", out)
-    ai_say("")
+    try:
+        let lg = disk_conn().read_file(chat.out .. ".log").split("\n")[0]
+        ai_say(lg.replace("[sp-ai] ", "") if lg.starts_with("[sp-ai]") else "")
+    catch e:
+        ai_say("")
+
+# ---- local models: the list, the download (linuxd) and the check of the hash (sp-ai --verify, native) ----
+let mdl = nil
+
+func mdl_say(t):
+    if mdl != nil:
+        mdl.status.set_text(t)
+
+func mdl_items():
+    let items = []
+    for m in aimodels.MODELS:
+        let mark = "[ready] " if ai_installed(m) else "        "
+        let cur = " *" if m[0] == settings.ai_lmodel else ""
+        items.append(mark .. m[1] .. "  " .. m[2] .. " " .. m[3] .. "  " .. mib(m[5]) .. cur)
+    return items
+
+func mdl_refresh():
+    if mdl == nil:
+        return nil
+    mdl.list.items = mdl_items()
+    mdl.list.dirty()
+
+func mdl_use(m):
+    settings.ai_lmodel = m[0]
+    settings.ai_engine = "local"
+    save_settings()
+    mdl_refresh()
+    ai_sync_view()
+    mdl_say("Using " .. m[1] .. " (context " .. to_string(settings.ai_ctx // 1024) .. "K)")
+
+func ai_models_open(b):
+    if mdl != nil:
+        desk.activate(mdl.frame)
+        return nil
+    let p = place()
+    let list = gui.listbox(mdl_items(), nil, 13)
+    let status = gui.label("1-bit / 1.58-bit models (0.5B-8B) and 4-bit models (up to 2B). Pick one and press Download.", 1, 440)
+    mdl = {list: list, status: status, frame: nil, busy: false, cur: nil}
+    func chosen():
+        let i = list.selected
+        if i < 0 or i >= len(aimodels.MODELS):
+            return nil
+        return aimodels.MODELS[i]
+    func download(w):
+        let m = chosen()
+        if m == nil or mdl.busy:
+            return nil
+        if ai_installed(m):
+            mdl_use(m)
+            return nil
+        let svc = linux_service()
+        if svc == nil:
+            mdl_say("The Linux layer did not start")
+            return nil
+        ai_mkdirs()
+        mdl.busy = true
+        mdl.cur = m
+        mdl_say("Downloading " .. m[1] .. " (the Linux layer is busy meanwhile) ...")
+        ipc.send(svc, "ai\tpull\t" .. m[4] .. "\t" .. ai_model_path(m) .. "\t" .. to_string(m[5]))
+    func use(w):
+        let m = chosen()
+        if m == nil:
+            return nil
+        if not ai_installed(m):
+            mdl_say("Download " .. m[1] .. " first")
+            return nil
+        mdl_use(m)
+    func remove(w):
+        let m = chosen()
+        if m == nil or mdl.busy:
+            return nil
+        for f in [ai_model_path(m), ai_model_path(m) .. ".part"]:
+            try:
+                disk_conn().unlink(f)
+            catch e:
+                pass
+        mdl_refresh()
+        mdl_say("Deleted " .. m[1])
+    func ctx_changed(w):
+        settings.ai_ctx = CTX_CHOICES[w.selected]
+        save_settings()
+        mdl_say("Context: " .. to_string(settings.ai_ctx // 1024) .. "K tokens (cut down automatically when the memory is short)")
+    let cur = 0
+    for i in range(len(CTX_CHOICES)):
+        if CTX_CHOICES[i] == settings.ai_ctx:
+            cur = i
+    let ctxdd = gui.dropdown(["Context 8K (default)", "Context 16K", "Context 32K", "Context 64K"], cur, ctx_changed)
+    let bar = gui.row([gui.button("Download", download), gui.button("Use", use), gui.button("Delete", remove), ctxdd], 6, 0)
+    let col = gui.column([list, bar, status], 6, 6)
+    col.set_size(480, 330)
+    mdl.frame = desk.open_window("Local models", p[0], p[1], 480, 356, col)
+    func closing(f):
+        mdl = nil
+        return true
+    mdl.frame.on_close = closing
+
+func mdl_message(q):
+    if mdl == nil:
+        return nil
+    if q[0] == "ai_pull":
+        let done = to_int(q[1])
+        let total = to_int(q[2])
+        mdl_say("Downloading " .. mdl.cur[1] .. ": " .. to_string(done // 1048576) .. " / " .. to_string(total // 1048576) .. " MiB (" .. to_string(done * 100 // imax(total, 1)) .. "%)")
+    elif q[0] == "ai_pull_err":
+        mdl.busy = false
+        mdl_say("Download failed: " .. (q[1] if len(q) > 1 else "?"))
+    elif q[0] == "ai_pulled":
+        mdl_say("Checking " .. mdl.cur[1] .. " (SHA-256) ...")
+        let sh = find_shell()
+        let svc = linux_service()
+        if sh == nil or svc == nil:
+            mdl.busy = false
+            mdl_say("Downloaded, but there is no Linux shell to check the hash")
+            return nil
+        let ses = {n: -1, queue: [], term: XSink(), frame: nil, last: "", sink: true}
+        ses.done = mdl_verified
+        pty_waiting.append(ses)
+        let cmd = AI_DIR .. "/bin/sp-ai --verify " .. ai_model_path(mdl.cur) .. " " .. mdl.cur[6] .. " > " .. AI_DIR .. "/verify.txt; echo rc=$? >> " .. AI_DIR .. "/verify.txt"
+        ipc.send(svc, "ptyrun\t24\t80\t/\t" .. sh .. "\t" .. sh .. "\x1f-c\x1f" .. cmd .. "\tPATH=/usr/bin:/bin")
+
+func mdl_verified():
+    if mdl == nil:
+        return nil
+    mdl.busy = false
+    let t = ""
+    try:
+        t = disk_conn().read_file(AI_DIR .. "/verify.txt")
+    catch e:
+        t = ""
+    let m = mdl.cur
+    if t.find("rc=0") >= 0:
+        mdl_refresh()
+        mdl_use(m)
+        mdl_say("Ready: " .. m[1] .. " (hash verified). Use the chat to talk to it.")
+    else:
+        try:
+            disk_conn().unlink(ai_model_path(m))
+        catch e:
+            pass
+        mdl_refresh()
+        mdl_say("The file is not the expected one (hash differs); it was deleted. Press Download to try again.")
 
 # the answer of an OpenAI-compatible service: choices[0].message.content
 func ai_reply_text(raw):
@@ -1298,7 +1576,7 @@ func ai_settings(b):
     let base = gui.input(settings.ai_base if settings.ai_base != "" else AI_BASE)
     let model = gui.input(settings.ai_model if settings.ai_model != "" else AI_MODEL)
     let key = gui.input(settings.ai_key, "API key (for example a Groq key)")
-    let local = gui.input(settings.ai_local if settings.ai_local != "" else AI_LOCAL)
+    let local = gui.input(settings.ai_local, "(empty: the model chosen in Local models)")
     let note = gui.label("The key is kept on this computer only (/etc/sprintos.json) and sent only to the service above.", 1, 300)
     let frame = nil
     func save(w):
@@ -1310,19 +1588,104 @@ func ai_settings(b):
         save_settings()
         ai_say("Saved: " .. ("online" if settings.ai_engine == "api" else "local"))
         desk.close_frame(frame)
-    let grid = gui.grid(2, [gui.label("Engine"), eng, gui.label("Service URL"), base, gui.label("Model"), model, gui.label("API key"), key, gui.label("Local command"), local], 4, 4)
-    frame = desk.open_window("AI settings", p[0], p[1], 460, 220, gui.column([grid, note, gui.button("Save", save)], 6, 6))
+    let grid = gui.grid(2, [gui.label("Engine"), eng, gui.label("Service URL"), base, gui.label("Model"), model, gui.label("API key"), key, gui.label("Own command"), local], 4, 4)
+    frame = desk.open_window("AI settings", p[0], p[1], 460, 250, gui.column([grid, note, gui.row([gui.button("Save", save), gui.button("Local models ...", ai_models_open)], 6, 0)], 6, 6))
+
+const AI_API_MODELS = [["openai/gpt-oss-20b", "GPT-OSS 20B"], ["openai/gpt-oss-120b", "GPT-OSS 120B"], ["qwen/qwen3-32b", "Qwen3 32B"], ["llama-3.3-70b-versatile", "Llama 3.3 70B"]]
+
+func ai_model_items():
+    let items = []
+    for a in AI_API_MODELS:
+        items.append(["api:" .. a[0], a[1], "Online (API key)", true])
+    for m in aimodels.MODELS:
+        items.append(["local:" .. m[0], m[1], "Local " .. m[2] .. " " .. m[3] .. "  " .. mib(m[5]) .. ("  ready" if ai_installed(m) else "  tap to download"), ai_installed(m)])
+    return items
+
+func ai_current_key():
+    if settings.ai_engine == "local":
+        return "local:" .. settings.ai_lmodel
+    return "api:" .. (settings.ai_model if settings.ai_model != "" else AI_MODEL)
+
+func ai_current_name():
+    let k = ai_current_key()
+    for it in ai_model_items():
+        if it[0] == k:
+            return it[1]
+    return "Choose a model" if settings.ai_engine == "local" else k.slice(4, len(k))
+
+# the thinking slider works for gpt-oss / qwen3 (online) and for the qwen3-based local models
+func ai_think_on():
+    if settings.ai_engine == "local":
+        let m = ai_model(settings.ai_lmodel)
+        return m != nil and m[7] == "qwen3"
+    let n = settings.ai_model if settings.ai_model != "" else AI_MODEL
+    return n.find("gpt-oss") >= 0 or n.find("qwen3") >= 0
+
+func ai_sync_view():
+    if chat == nil:
+        return nil
+    let v = chat.view
+    v.title = "SprintOS AI"
+    v.model_items = ai_model_items()
+    v.model_key = ai_current_key()
+    v.title = ai_current_name()
+    v.think_enabled = ai_think_on()
+    v.think_index = settings.ai_think
+    v.ctx_index = 0
+    for i in range(len(CTX_CHOICES)):
+        if CTX_CHOICES[i] == settings.ai_ctx:
+            v.ctx_index = i
+    v.dirty()
+
+func ai_pick_model(v, key):
+    let id = key.slice(key.find(":") + 1, len(key))
+    if key.starts_with("api:"):
+        settings.ai_model = id
+        settings.ai_engine = "api"
+        save_settings()
+        ai_sync_view()
+        ai_say("")
+        if settings.ai_key == "":
+            ai_say("This model is online: enter your API key in Settings")
+        return nil
+    let m = ai_model(id)
+    if m == nil:
+        return nil
+    if not ai_installed(m):
+        ai_say(m[1] .. " is not on this computer yet: press Download")
+        ai_models_open(nil)
+        return nil
+    settings.ai_lmodel = id
+    settings.ai_engine = "local"
+    save_settings()
+    ai_sync_view()
+    ai_say("")
 
 func ai_open(ic = nil):
     if chat != nil:
         desk.activate(chat.frame)
         return nil
     let p = place()
-    let view = chatui.ChatView(ai_send, "SprintOS AI")
+    let lm = ai_model(settings.ai_lmodel)
+    let view = chatui.ChatView(ai_send, "SprintOS AI" .. ((" - " .. lm[1]) if settings.ai_engine == "local" and lm != nil else ""))
     view.on_new = ai_new
+    view.on_model = ai_pick_model
+    view.ctx_labels = ["8K", "16K", "32K", "64K"]
+    view.think_labels = ["Off", "Low", "Medium", "High"]
+    func on_ctx(vv, i):
+        settings.ai_ctx = CTX_CHOICES[i]
+        save_settings()
+        ai_say("Context " .. vv.ctx_labels[i] .. " tokens (cut down automatically when the memory is short)")
+    func on_think(vv, i):
+        settings.ai_think = i
+        save_settings()
+        ai_say("Thinking: " .. vv.think_labels[i])
+    view.on_ctx = on_ctx
+    view.on_think = on_think
     view.on_settings = ai_settings
     view.suggestions = ["Explain what SprintOS is", "Teach me a few terminal commands", "Write a short poem about the sea"]
     chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil}
+    ai_sync_view()
     view.set_size(560, 420)
     chat.frame = desk.open_window("AI Chat", p[0], p[1], 560, 446, view)
     func closing(f):
@@ -1347,6 +1710,8 @@ func linux_message(text):
         store_message(q)
     elif q[0] == "ai_done" or q[0] == "ai_err":
         ai_message(q)
+    elif q[0] == "ai_pull" or q[0] == "ai_pulled" or q[0] == "ai_pull_err":
+        mdl_message(q)
     elif q[0] == "shmseg":
         xdisplay_message(q)
     elif q[0] == "ok" and len(q) > 2:
