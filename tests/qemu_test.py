@@ -105,7 +105,7 @@ def desktop():
             c("mouse_button 0", 0.3)
         DOCK_Y = 752
         def dock(i):
-            return 288 + 28 * i
+            return 60 + 8 + 28 * i + 11                   # the taskbar (Windows style): the Start button is 60 wide, then the programs, 28 px apart
         click(dock(0), DOCK_Y)                          # the dock's first icon: Terminal (one click: a second click on an active window's icon minimizes it)
         time.sleep(1.5)
         check("[guid] open Terminal" in log(), "a click on the dock opens an app")
