@@ -1026,11 +1026,15 @@ func cos_launch(path):
     if svc == nil:
         log("C-OS program " .. path .. ": the Linux layer did not start")
         return nil
-    ipc.send(svc, "run\t" .. runner .. "\t" .. runner .. "\x1f" .. path .. "\tHOME=/root\x1fPATH=/usr/bin:/bin:/usr/sbin:/sbin")
+    ipc.send(svc, "run\t" .. runner .. "\t" .. runner .. "\x1f" .. path .. "\tHOME=/root\x1fPATH=/usr/bin:/bin:/usr/sbin:/sbin\x1fCOS_SCREEN=" .. to_string(W // S - 8) .. "x" .. to_string(H // S - 40))
     log("start C-OS program " .. path)
 
 func cos_opener(path):
     return a => cos_launch(path)
+
+# C-OS Studio, the standard IDE: a C-OS program (/bin/studio.c-os, with the TinyCC compiler /bin/tcc.c-os and the SDK in /system/sdk), run through sp-cosrun; one window
+func studio_open(ic = nil):
+    cos_launch("/bin/studio.c-os")
 
 # the C-OS app store: the Linux layer (it owns the network) downloads the signed catalog and the packs; C-OS programs land in /apps/<id> and are started through sp-cosrun
 let store = nil
@@ -2816,7 +2820,7 @@ func make_start(d):
         rec.append(recent_entry(r))
     if len(rec) == 0:
         rec = [["(none yet)", nil]]
-    return [["Accessories", [entry("Terminal"), entry("Files"), entry("Notes"), entry("Paint"), entry("Calendar"), entry("Calculator"), entry("Explorer"), entry("Demo"), entry("Shell")]],
+    return [["Accessories", [entry("Terminal"), entry("C-OS Studio"), entry("Files"), entry("Notes"), entry("Paint"), entry("Calendar"), entry("Calculator"), entry("Explorer"), entry("Demo"), entry("Shell")]],
             ["System", [entry("System"), entry("Settings"), entry("About")]],
             ["C-OS Apps", [["Store ...", a => store_open()], "-"] + cos_menu()],
             ["Recent", rec],
@@ -2829,9 +2833,9 @@ if settings.debug:
     desk.every(1000, debug_screens)
 desk.set_start_menu(make_start)
 desk.set_desktop_menu([entry("Terminal"), entry("Files"), entry("Notes"), "-", entry("Settings"), entry("About")])
-const TITLES = {"Minecraft": ["Game"], "Images": ["Image viewer"], "Audio": ["Audio player"], "Video": ["Video player"], "System": ["System"], "Paint": ["Paint"]}
+const TITLES = {"C-OS Studio": ["C-OS Studio"], "Minecraft": ["Game"], "Images": ["Image viewer"], "Audio": ["Audio player"], "Video": ["Video player"], "System": ["System"], "Paint": ["Paint"]}
 for item in [["Terminal", open_terminal], ["Notes", open_notes], ["Files", open_files], ["System", open_monitor], ["Paint", open_paint], ["Calendar", open_calendar], ["Calculator", open_calculator], ["Images", w => media_ui.open_image(w)], ["Audio", w => media_ui.open_audio(w)], ["Video", w => media_ui.open_video(w)],
-             ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings], ["C-OS Apps", store_open], ["AI Chat", ai_open]]:
+             ["About", open_about], ["Demo", open_demo], ["Explorer", open_explorer], ["Shell", open_shell], ["Linux display", open_xdisplay], ["Minecraft", open_minecraft], ["Settings", open_settings], ["C-OS Apps", store_open], ["AI Chat", ai_open], ["C-OS Studio", studio_open]]:
     desk.add_app(item[0], program(item[0], item[1]), TITLES[item[0]] if item[0] in TITLES else nil)
 
 func icon_opener(label):
