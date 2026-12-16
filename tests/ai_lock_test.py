@@ -128,6 +128,18 @@ try:
 except Exception as e:
     check(False, "local: /etc/ai.history can be read back (%s)" % e)
 
+# ---- the local engine: what the model has written so far (its thoughts) is shown while it works ----
+cfg = {"autostart": "AI Chat", "ai_engine": "local", "ai_local": "{ echo '<think>adding two and two'; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do cat /etc/ai.prompt >/dev/null; done; echo '</think>FOUR'; }", "aitest": "2+2?"}
+disk = make_disk("live", {"/etc/sprintos.json": json.dumps(cfg)}, programs=("dash", "echo", "cat"))
+q = Qemu("live", disk)
+try:
+    check(q.wait("[guid] AI live: (", 90) and q.wait("tokens) adding two and two", 5), "thinking: the thoughts written so far and the token count are shown while the model works")
+    check(q.wait("[guid] AI history saved", 60), "thinking: the answer follows (the thoughts are not part of it)")
+finally:
+    q.close()
+live = sprintfs(os.path.join(OUT, "live.img"), "cat", "/etc/ai.history")
+check('"FOUR"' in live and "adding two" not in live, "thinking: the saved answer is FOUR without the thoughts")
+
 # ---- the AI chat ----
 requests = []
 class Mock(http.server.BaseHTTPRequestHandler):

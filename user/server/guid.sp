@@ -1211,11 +1211,49 @@ func ai_say(t):
     if chat != nil:
         chat.view.set_notice(t)
 
+# a sign of life while the model works: the seconds, and for the local engine the tokens written so far (about 4 bytes each) and the tail of its thoughts
+func ai_live_poll(a):
+    if chat == nil or not chat.busy:
+        return nil
+    let now = psys.ms()
+    if chat.since == nil:
+        chat.since = now
+    let head = "(" .. to_string((now - chat.since) // 1000) .. " s"
+    let body = ""
+    if chat.ses != nil and chat.out != nil and chat.out != "":
+        try:
+            let raw = disk_conn().read_file(chat.out)
+            let keep = []
+            for l in raw.split("\n"):
+                if not (l.starts_with("llama_completion:") or l.starts_with("llama_perf") or l.starts_with("[sp-ai]")):
+                    keep.append(l)
+            let t = keep.join("\n").replace("[end of text]", "")
+            let b = t.find("<think>")
+            if b >= 0 and t.find("</think>") < 0:
+                t = t.slice(b + 7, len(t))
+            head = head .. ", ~" .. to_string(len(t) // 4) .. " tokens"
+            t = t.trim()
+            body = t if len(t) <= 600 else utf8_tail(t, 600)
+        catch e:
+            if chat.live_logged != "err":
+                chat.live_logged = "err"
+                log("AI live: " .. to_string(e))
+    try:
+        chat.view.set_live(head .. ")", body)
+    catch e:
+        log("AI live view: " .. to_string(e))
+    if body != "" and chat.live_logged != true:
+        chat.live_logged = true
+        log("AI live: " .. head .. ") " .. (body if len(body) <= 60 else body.slice(0, 60)))
+
 func ai_show(who, text):
     chat.view.add_msg("user" if who == "You" else "assistant", text)
 
 func ai_idle():
     chat.busy = false
+    chat.since = nil
+    chat.live_logged = false
+    chat.view.set_live("", "")
     chat.view.set_busy(false)
 
 func ai_new(v):
@@ -2051,7 +2089,7 @@ func ai_open(ic = nil):
     view.on_memory = ai_memory_open
     view.on_history = ai_history_open
     view.suggestions = ["Explain what SprintOS is", "Teach me a few terminal commands", "Write a short poem about the sea"]
-    chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil, id: 0, compacting: false, real: nil, mem_note: "", mem_lines: []}
+    chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil, id: 0, compacting: false, real: nil, mem_note: "", mem_lines: [], since: nil, live_logged: false, out: ""}
     ai_sync_view()
     view.set_size(560, 420)
     chat.frame = desk.open_window("AI Chat", p[0], p[1], 560, 446, view)
@@ -2073,6 +2111,7 @@ func ai_open(ic = nil):
     log("open AI Chat")
 
 desk.every(400, a => (chat.view.tick() if chat != nil else nil))
+desk.every(1000, ai_live_poll)
 
 # messages from the Linux layer
 func linux_message(text):
