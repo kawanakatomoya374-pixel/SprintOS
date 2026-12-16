@@ -189,7 +189,7 @@ const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
 const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
-let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", ai_memory: "", lock_hash: "", lock_boot: false, lock_idle: 0, aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", ai_memory: "", ai_compact: true, lock_hash: "", lock_boot: false, lock_idle: 0, aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
 
 func load_settings():
     try:
@@ -206,6 +206,8 @@ func load_settings():
             for k in ["ai_base", "ai_model", "ai_key", "ai_local", "aitest", "ai_memory", "lock_hash"]:
                 if k in v and type(v[k]) == "string":
                     settings[k] = v[k]
+            if "ai_compact" in v and type(v.ai_compact) == "bool":
+                settings.ai_compact = v.ai_compact
             if "lock_idle" in v and type(v.lock_idle) == "int" and v.lock_idle >= 0 and v.lock_idle <= 240:
                 settings.lock_idle = v.lock_idle
             if "lock_boot" in v and type(v.lock_boot) == "bool":
@@ -1224,6 +1226,51 @@ func ai_local_prompt():
     t.append("Assistant:")
     return t.join("\n")
 
+# ---- automatic compaction: when the conversation outgrows the window, the older turns are summarised by the same model ------------------
+const COMPACT_ASK = "Summarize our conversation so far in at most 120 words. Keep names, facts, numbers, decisions and open questions. Reply with the summary only."
+
+func ai_fail():
+    ai_compact_abort()
+    ai_idle()
+
+# the size of the conversation (bytes) against the window: about two bytes per token, compact beyond 60 % of it
+func ai_should_compact():
+    if len(chat.msgs) < 5:
+        return nil
+    let total = 0
+    for m in chat.msgs:
+        total += len(m.content) + 24
+    return total > settings.ai_ctx * 12 // 10
+
+func ai_compact_start(svc):
+    let n = len(chat.msgs)
+    chat.real = chat.msgs
+    chat.msgs = chat.real.slice(0, n - 3) + [{role: "user", content: COMPACT_ASK}]
+    chat.compacting = true
+    ai_say("Compacting the earlier conversation ...")
+    ai_dispatch(svc)
+
+func ai_compact_abort():
+    if chat != nil and chat.compacting:
+        chat.msgs = chat.real
+        chat.compacting = false
+        chat.real = nil
+
+func ai_compacted(summary):
+    let real = chat.real
+    let n = len(real)
+    chat.msgs = [{role: "user", content: "[Summary of the earlier conversation] " .. summary}, {role: "assistant", content: "Understood."}] + real.slice(n - 3, n)
+    chat.compacting = false
+    chat.real = nil
+    chat.busy = true
+    chat.view.set_busy(true)
+    ai_say("Compacted " .. to_string(n - 3) .. " messages into a summary")
+    let svc = linux_service()
+    if svc == nil:
+        ai_idle()
+        return nil
+    ai_dispatch(svc)
+
 func ai_send(v, text):
     if chat == nil or chat.busy:
         return nil
@@ -1239,6 +1286,13 @@ func ai_send(v, text):
     chat.busy = true
     chat.view.set_busy(true)
     ai_say("")
+    if settings.ai_compact and ai_should_compact():
+        ai_compact_start(svc)
+        return nil
+    ai_dispatch(svc)
+
+# send chat.msgs to the engine (the answer comes back through ai_message / ai_local_done)
+func ai_dispatch(svc):
     if settings.ai_engine == "local":
         ai_local_start(svc)
         return nil
@@ -1252,7 +1306,7 @@ func ai_send(v, text):
     try:
         disk_conn().write_file("/etc/ai.req", json.stringify(req))
     catch e:
-        ai_idle()
+        ai_fail()
         ai_say("Cannot write the request: " .. e.message)
         return nil
     ipc.send(svc, "ai\tchat\t" .. (settings.ai_base if settings.ai_base != "" else AI_BASE) .. "\t" .. settings.ai_key)
@@ -1341,7 +1395,7 @@ func ai_local_start(svc):
     let custom = settings.ai_local != ""
     let m = ai_model(settings.ai_lmodel)
     if not custom and (m == nil or not ai_installed(m)):
-        ai_idle()
+        ai_fail()
         ai_say("Choose a local model first: Settings > Local models ...")
         ai_models_open(nil)
         return nil
@@ -1355,11 +1409,11 @@ func ai_local_start(svc):
             disk_conn().write_file("/etc/ai.prompt", ai_local_prompt())
             disk_conn().write_file("/etc/ai.out", "")
         catch e:
-            ai_idle()
+            ai_fail()
             ai_say("Cannot write the prompt: " .. e.message)
             return nil
         if sh == nil:
-            ai_idle()
+            ai_fail()
             ai_say("No Linux shell on the disk (install a Linux pack from C-OS Apps)")
             return nil
         chat.out = "/etc/ai.out"
@@ -1371,7 +1425,7 @@ func ai_local_start(svc):
     try:
         disk_conn().write_file(AI_DIR .. "/prompt.txt", pr[0])
     catch e:
-        ai_idle()
+        ai_fail()
         ai_say("Cannot write the prompt: " .. e.message)
         return nil
     chat.out = AI_DIR .. "/out.txt"
@@ -1403,6 +1457,7 @@ func ai_local_done():
         out = ""
     ai_idle()
     if out == "":
+        ai_compact_abort()
         let why = ""
         try:
             let lg = disk_conn().read_file(chat.out .. ".log") if chat.out != "/etc/ai.out" else disk_conn().read_file("/etc/ai.err")
@@ -1414,6 +1469,9 @@ func ai_local_done():
         catch e:
             why = ""
         ai_say("The local model gave no answer" .. (": " .. why.slice(0, 140) if why != "" else " (is /opt/ai/bin/sp-ai installed?)"))
+        return nil
+    if chat.compacting:
+        ai_compacted(out)
         return nil
     chat.msgs.append({role: "assistant", content: out})
     ai_show("AI", out)
@@ -1586,6 +1644,7 @@ func ai_message(q):
         return nil
     ai_idle()
     if q[0] == "ai_err":
+        ai_compact_abort()
         ai_say("Error: " .. (q[1] if len(q) > 1 else "?"))
         return nil
     let raw = ""
@@ -1596,7 +1655,11 @@ func ai_message(q):
         return nil
     let r = ai_reply_text(raw)
     if not r[0]:
+        ai_compact_abort()
         ai_say("Error (HTTP " .. (q[1] if len(q) > 1 else "?") .. "): " .. r[1])
+        return nil
+    if chat.compacting:
+        ai_compacted(r[1].trim())
         return nil
     chat.msgs.append({role: "assistant", content: r[1].trim()})
     ai_show("AI", r[1].trim())
@@ -1610,6 +1673,7 @@ func ai_settings(b):
     let model = gui.input(settings.ai_model if settings.ai_model != "" else AI_MODEL)
     let key = gui.input(settings.ai_key, "API key (for example a Groq key)")
     let local = gui.input(settings.ai_local, "(empty: the model chosen in Local models)")
+    let comp = gui.checkbox("Compact long conversations automatically", settings.ai_compact)
     let note = gui.label("The key is kept on this computer only (/etc/sprintos.json) and sent only to the service above.", 1, 300)
     let frame = nil
     func save(w):
@@ -1618,11 +1682,12 @@ func ai_settings(b):
         settings.ai_model = model.text.trim()
         settings.ai_key = key.text.trim()
         settings.ai_local = local.text.trim()
+        settings.ai_compact = comp.checked
         save_settings()
         ai_say("Saved: " .. ("online" if settings.ai_engine == "api" else "local"))
         desk.close_frame(frame)
     let grid = gui.grid(2, [gui.label("Engine"), eng, gui.label("Service URL"), base, gui.label("Model"), model, gui.label("API key"), key, gui.label("Own command"), local], 4, 4)
-    frame = desk.open_window("AI settings", p[0], p[1], 460, 250, gui.column([grid, note, gui.row([gui.button("Save", save), gui.button("Local models ...", ai_models_open)], 6, 0)], 6, 6))
+    frame = desk.open_window("AI settings", p[0], p[1], 460, 250, gui.column([grid, comp, note, gui.row([gui.button("Save", save), gui.button("Local models ...", ai_models_open)], 6, 0)], 6, 6))
 
 const AI_API_MODELS = [["openai/gpt-oss-20b", "GPT-OSS 20B"], ["openai/gpt-oss-120b", "GPT-OSS 120B"], ["qwen/qwen3-32b", "Qwen3 32B"], ["llama-3.3-70b-versatile", "Llama 3.3 70B"]]
 
@@ -1851,7 +1916,7 @@ func ai_open(ic = nil):
     view.on_memory = ai_memory_open
     view.on_history = ai_history_open
     view.suggestions = ["Explain what SprintOS is", "Teach me a few terminal commands", "Write a short poem about the sea"]
-    chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil, id: 0}
+    chat = {view: view, msgs: [], busy: false, frame: nil, ses: nil, id: 0, compacting: false, real: nil}
     ai_sync_view()
     view.set_size(560, 420)
     chat.frame = desk.open_window("AI Chat", p[0], p[1], 560, 446, view)
