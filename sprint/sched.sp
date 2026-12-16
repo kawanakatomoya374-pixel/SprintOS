@@ -40,6 +40,7 @@ func log(s):
 # what a program may do beyond computing: the framebuffer and input (gui), and the I/O ports of a driver
 const GUI = ["guid"]
 const PORTS = {fsd: [0xCF8, 8, 0x1F0, 8, 0x3F6, 1, 0x170, 8, 0x376, 1, 0xC000, 0x1000], gpud: [0xCF8, 8], inputd: [0x60, 1, 0x64, 1], netd: [0xCF8, 8], audiod: [0xCF8, 8, 0xC000, 0x1000], usbd: [0xCF8, 8, 0xC000, 0x1000]}
+const INTERACTIVE = ["guid", "inputd", "gpud"]       # the mouse, the keyboard and the screen: picked before everything else (see pick)
 const LX = ["linuxd"]                 # may create and drive Linux programs
 const DRIVERS = ["gpud", "netd", "fsd", "audiod", "usbd"]       # may map device registers and allocate DMA memory
 let hb_ticks = 0
@@ -842,6 +843,7 @@ func timed_pf(p):
     return r
 
 # called by a CPU that has nothing to do: the context to run next (0 = idle until the next interrupt)
+let pick_n = 0
 export func pick(cpu):
     if t_start == 0:
         t_start = hw.ticks_us()
@@ -850,13 +852,23 @@ export func pick(cpu):
     take_irqs()
     ready(now)
     let n = len(order)
-    # the Linux layer's server goes first: every Linux thread waits for its answers, so a ready server before 50 ready threads keeps all of them moving
+    # who goes first: the desktop and the drivers (guid, inputd, gpud, ...: the mouse and the screen), then the Linux layer's server (every Linux thread waits for its answers,
+    # so a ready server before 50 ready threads keeps all of them moving); the others take turns. Every 4th pick is a plain turn for everybody, so a busy server
+    # (a pack being installed, a download) cannot starve the processes behind it, and a busy desktop cannot starve the server.
+    pick_n += 1
     let first = -1
-    for i in range(n):
-        let sp = procs[order[i]]
-        if sp.lx and sp.state == "run":
-            first = i
-            break
+    if pick_n % 4 != 0:
+        for i in range(n):
+            let sp = procs[order[i]]
+            if sp.state == "run" and INTERACTIVE.contains(sp.name):
+                first = i
+                break
+        if first < 0:
+            for i in range(n):
+                let sp = procs[order[i]]
+                if sp.lx and sp.state == "run":
+                    first = i
+                    break
     for i in range(n):
         let j = first if (first >= 0 and i == 0) else (rr + i) % n
         let p = procs[order[j]]
