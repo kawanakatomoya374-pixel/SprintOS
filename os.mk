@@ -287,6 +287,10 @@ $(OSB)/sprintos-lxtest.img: $(OSB)/kernel.elf os/boot/sprintboot.sp os/boot/bios
 os-ai-test: $(OSB)/sprintos.img $(BUILD)/sprint
 	python3 os/tests/ai_lock_test.py $(OSB)/sprintos.img
 
+# GCC 14 (the store pack with static-PIE cc1/driver, tools/linux/build_gcc_pie.sh) compiles and runs C and C++ programs (skipped without the pack and the build)
+os-gcc-test: $(OSB)/sprintos-lxrun.img $(BUILD)/sprint
+	python3 os/tests/gcc_test.py $(OSB)/sprintos-lxrun.img
+
 os-linux-test: $(OSB)/sprintos-lxtest.img $(BUILD)/sprint
 	python3 os/tests/linux_test.py $(OSB)/sprintos-lxtest.img
 

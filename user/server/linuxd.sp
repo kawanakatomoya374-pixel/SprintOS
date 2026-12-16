@@ -1004,6 +1004,8 @@ let tmpfile_n = 0
 
 func do_open(g, path, flags, mode):
     let p = abspath(g, path)
+    if p == "/proc/self/exe" or p == "/proc/" .. to_string(g.pid) .. "/exe":      # (libbacktrace, GCC's crash report, opens the running program through it)
+        p = g.exe
     if (flags & 0o20200000) == 0o20200000:            # O_TMPFILE: an unnamed file in that directory: made under a private name that is unlinked at once (an open file survives its unlink)
         tmpfile_n += 1
         let tp = (p if p != "/" else "") .. "/.tmpfile-" .. to_string(g.pid) .. "-" .. to_string(tmpfile_n)
@@ -3925,7 +3927,11 @@ func serve_fault(g, tid, q):
     if verbose and c != nil:
         let rip = u64(c, 120)
         let rsp = u64(c, 128)
-        log("fault pid " .. to_string(g.pid) .. " tid " .. to_string(tid) .. " vec " .. to_string(vec) .. " addr " .. to_string(addr) .. " err " .. to_string(err) .. " rip " .. where_is(g, rip) .. " rsp " .. to_string(rsp) .. " handler " .. ("none" if act == nil or act[0] <= 1 else "yes"))
+        log("fault pid " .. to_string(g.pid) .. " tid " .. to_string(tid) .. " vec " .. to_string(vec) .. " addr " .. to_string(addr) .. " err " .. to_string(err) .. " rip " .. where_is(g, rip) .. " (" .. to_string(rip) .. ")" .. " rsp " .. to_string(rsp) .. " handler " .. ("none" if act == nil or act[0] <= 1 else "yes"))
+        let regs = ""
+        for nm_off in [["rax", 0], ["rbx", 8], ["rcx", 16], ["rdx", 24], ["rsi", 32], ["rdi", 40], ["rbp", 48], ["r12", 88], ["r13", 96], ["r14", 104], ["r15", 112]]:
+            regs = regs .. " " .. nm_off[0] .. "=" .. to_string(u64(c, nm_off[1]))
+        log("fault regs:" .. regs)
         let vr = vm_find(g, addr)
         log("fault address in the program's map: " .. ("none" if vr == nil else (to_string(vr[0]) .. ".." .. to_string(vr[1]) .. " prot " .. to_string(vr[2]))))
         let stk = rd(g, rsp, 64)

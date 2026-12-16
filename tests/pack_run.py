@@ -14,7 +14,7 @@ a = ap.parse_args()
 SP = os.environ.get("SPRINT", "build/sprint")
 COSAPPS = os.environ.get("COS_APPS", "/home/user/C-OS-APPS")
 OUT = os.path.join(os.path.dirname(a.img), "shots"); os.makedirs(OUT, exist_ok=True)
-tmp = tempfile.mkdtemp()
+tmp = tempfile.mkdtemp(); import atexit, shutil; atexit.register(shutil.rmtree, tmp, True)
 disk = a.reuse or os.path.join(tmp, "disk.img")
 def tool(*args, allow=()):
     return subprocess.run([SP, "run", "--max-heap", "8589934592", "--allow-read=" + tmp, "--allow-write=" + tmp, "--allow-read=" + os.path.dirname(os.path.abspath(disk)), "--allow-write=" + os.path.dirname(os.path.abspath(disk))] + ["--allow-read=" + x for x in allow] + ["tools/sprintfs.sp", disk] + list(args), capture_output=True, text=True)

@@ -358,6 +358,8 @@ func imin(a, b):
 
 # a user context that starts at rip with stack pointer sp (ring 3, interrupts on, FPU / SSE state reset)
 export func setup_user(p, rip, sp):
+    for r in range(15):                          # rax .. r15 start at zero (execve of a running program: rdx is the function the dynamic loader hands to atexit, a static program must see 0)
+        hw.poke64(p.ctx + 8 * r, 0)
     hw.poke64(p.ctx + CTX_RIP, rip)
     hw.poke64(p.ctx + CTX_RSP, sp)
     hw.poke64(p.ctx + CTX_RFLAGS, 0x202)
