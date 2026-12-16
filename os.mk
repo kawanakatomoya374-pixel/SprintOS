@@ -124,7 +124,7 @@ $(OSB)/sprintos-hybrid-test.img: $(OSB)/kernel.elf $(HYBRID_SP) $(BUILD)/sprint
 	$(BUILD)/sprint run --allow-read=$(OSB) --allow-write=$(OSB) os/boot/hybridboot.sp $(OSB)/kernel32.elf $@ "init=init" $(OSB)/kernel.elf
 
 # (os-explorer-test is at the end)
-.PHONY: os-lockbench os-gpu3d-resize-test os-gpu-resize-test os-video-gpu-test os-mc-gui-test os-mc-gpu-test os-egl-test os-drm-test os-gpu3d-test os-media-test os-audio-test os-usb-test os-jvm-test os-guard-test os-explorer-test os-linux-test os os-check os-kernel os-user os-iso os-run os-test os-img os-img-run os-img-test os-uefi os-uefi-run os-uefi-test os-hybrid os-hybrid-run os-hybrid-uefi-run os-hybrid-test
+.PHONY: os-ai-test os-lockbench os-gpu3d-resize-test os-gpu-resize-test os-video-gpu-test os-mc-gui-test os-mc-gpu-test os-egl-test os-drm-test os-gpu3d-test os-media-test os-audio-test os-usb-test os-jvm-test os-guard-test os-explorer-test os-linux-test os os-check os-kernel os-user os-iso os-run os-test os-img os-img-run os-img-test os-uefi os-uefi-run os-uefi-test os-hybrid os-hybrid-run os-hybrid-uefi-run os-hybrid-test
 # `make os`: check the tools, then build the bootable ISO
 os: os-check os-iso
 	@echo "ISO ready: $(OSB)/sprintos.iso   (try: make os-run)"
@@ -283,6 +283,10 @@ $(OSB)/sprintos-lxtest.img: $(OSB)/kernel.elf os/boot/sprintboot.sp os/boot/bios
 	$(BUILD)/sprint run --allow-read=$(OSB) --allow-write=$(OSB) os/boot/sprintboot.sp $(OSB)/kernel32.elf $@ "init=lxtest"
 
 # Linux programs (static-pie, built here with musl-gcc) run on SprintOS: the kernel forwards their system calls to linuxd, which answers them in Sprint
+# the lock screen and the AI chat (mock API server on the host; QEMU without display)
+os-ai-test: $(OSB)/sprintos.img $(BUILD)/sprint
+	python3 os/tests/ai_lock_test.py $(OSB)/sprintos.img
+
 os-linux-test: $(OSB)/sprintos-lxtest.img $(BUILD)/sprint
 	python3 os/tests/linux_test.py $(OSB)/sprintos-lxtest.img
 

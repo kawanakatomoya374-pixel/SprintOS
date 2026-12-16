@@ -189,7 +189,7 @@ const WALLPAPERS = [["Ocean", 0x1d2b53, 0x2a7f9e], ["Sunset", 0x4a1942, 0xe9724c
 const AUTOSTARTS = ["(nothing)", "Terminal", "Files", "Notes", "System", "Paint", "Calendar", "Calculator", "Images", "Audio", "Video", "Linux display", "Minecraft", "Settings"]
 # keys that can click for the second pointer (Fn: a few keyboards report it, so AltGr answers to it too)
 const MC_KEYS = ["Alt", "AltGr", "LCtrl", "RCtrl", "Menu", "Fn", "None"]
-let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", ai_memory: "", ai_compact: true, lock_hash: "", lock_boot: false, lock_idle: 0, aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
+let settings = {ai_think: 1, ai_lmodel: "", ai_ctx: 8192, ai_npred: 512, ai_engine: "api", ai_base: "", ai_model: "", ai_key: "", ai_local: "", ai_memory: "", ai_compact: true, lock_hash: "", lock_boot: false, lock_idle: 0, aihist: 0, aitest: "", store: "", storetest: "", theme: "dark", wallpaper: 0, scale: 0, tz: 0, h24: true, debug: false, autostart: "", open: "", volume: 90, mute: false, speed: 2, dbl: 400, mc: false, dragtest: false, animtest: false, mc_step: 8, mc_left: "Alt", mc_right: "Fn"}          # scale 0 = automatic; tz = hours from UTC; h24 = 24-hour clock
 
 func load_settings():
     try:
@@ -208,6 +208,8 @@ func load_settings():
                     settings[k] = v[k]
             if "ai_compact" in v and type(v.ai_compact) == "bool":
                 settings.ai_compact = v.ai_compact
+            if "aihist" in v and type(v.aihist) == "int":
+                settings.aihist = v.aihist
             if "lock_idle" in v and type(v.lock_idle) == "int" and v.lock_idle >= 0 and v.lock_idle <= 240:
                 settings.lock_idle = v.lock_idle
             if "lock_boot" in v and type(v.lock_boot) == "bool":
@@ -1922,6 +1924,18 @@ func ai_commit():
     while len(out) > AI_HIST_MAX:
         out.remove_at(0)
     hist_store(out)
+    log("AI history saved: " .. to_string(len(out)) .. " chats, " .. to_string(len(chat.msgs)) .. " messages")
+
+func ai_load_chat(c):
+    chat.msgs = []
+    chat.id = c.id
+    chat.mem_note = ""
+    chat.mem_lines = []
+    chat.view.clear()
+    for m in c.msgs:
+        chat.msgs.append({role: m.role, content: m.content})
+        ai_show("You" if m.role == "user" else "AI", m.content)
+    ai_say("Opened: " .. c.title)
 
 func ai_history_open(b):
     let chats = hist_load()
@@ -1947,15 +1961,7 @@ func ai_history_open(b):
         if chat.busy:
             ai_say("Wait for the answer first")
             return nil
-        chat.msgs = []
-        chat.id = c.id
-        chat.mem_note = ""
-        chat.mem_lines = []
-        chat.view.clear()
-        for m in c.msgs:
-            chat.msgs.append({role: m.role, content: m.content})
-            ai_show("You" if m.role == "user" else "AI", m.content)
-        ai_say("Opened: " .. c.title)
+        ai_load_chat(c)
         desk.close_frame(frame)
     func del_it(w):
         let c = pick()
@@ -2032,6 +2038,10 @@ func ai_open(ic = nil):
     desk.set_focus(view.composer)
     if settings.ai_engine == "api" and settings.ai_key == "" and settings.ai_base == "":
         ai_say("Press Settings and enter your API key (for example from Groq) to start")
+    if settings.aihist > 0:                       # a test aid: open this saved conversation first
+        for c in hist_load():
+            if c.id == settings.aihist:
+                ai_load_chat(c)
     if settings.aitest != "":
         let t = settings.aitest
         settings.aitest = ""
@@ -2709,6 +2719,7 @@ class LockView extends gui.Widget:
             desk.close_modal()
             return nil
         self.tries += 1
+        log("screen unlock failed")
         self.msg = "Wrong password"
         self.input.set_text("")
         self.dirty()
