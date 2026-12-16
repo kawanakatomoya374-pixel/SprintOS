@@ -184,6 +184,40 @@ try:
 except Exception as e:
     check(False, "history: /etc/ai.history can be read back (%s)" % e)
 
+# ---- thinking for a model that has no thinking mode of its own: it is asked to think in writing, the thoughts are hidden ----
+treq = []
+class Mock2(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        treq.append(body)
+        out = json.dumps({"choices": [{"message": {"role": "assistant", "content": "<think>6 times 7 is 42</think>The answer is 42."}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+srv2 = http.server.HTTPServer(("0.0.0.0", 0), Mock2)
+threading.Thread(target=srv2.serve_forever, daemon=True).start()
+for level in (2, 0):
+    treq.clear()
+    cfg = {"autostart": "AI Chat", "ai_engine": "api", "ai_base": "http://10.0.2.2:%d/v1" % srv2.server_address[1], "ai_key": "k", "ai_model": "plain-model", "ai_think": level, "aitest": "6 times 7?"}
+    disk = make_disk("think%d" % level, {"/etc/sprintos.json": json.dumps(cfg)})
+    q = Qemu("think%d" % level, disk)
+    try:
+        q.wait("[guid] AI history saved", 60)
+    finally:
+        q.close()
+    sysm = treq[0]["messages"][0]["content"] if treq else ""
+    if level:
+        check("between <think> and </think>" in sysm and "step by step" in sysm, "thinking: a model without a thinking mode is asked to think in writing (Thinking = Medium)")
+        saved = sprintfs(os.path.join(OUT, "think%d.img" % level), "cat", "/etc/ai.history")
+        check('"The answer is 42."' in saved and "<think>" not in saved, "thinking: the thoughts are hidden, only the answer is shown and saved")
+    else:
+        check(treq and "<think>" not in sysm, "thinking: Off sends no thinking instruction")
+srv2.shutdown()
+
 if fails:
     print("FAILED:", fails)
     sys.exit(1)

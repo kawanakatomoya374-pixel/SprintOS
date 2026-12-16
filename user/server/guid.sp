@@ -1198,9 +1198,10 @@ let chat = nil
 
 # the 256-character memory (settings.ai_memory) is told to the assistant in every conversation
 func ai_system():
+    let base = AI_SYSTEM .. ai_think_prompt()
     if settings.ai_memory == "":
-        return AI_SYSTEM
-    return AI_SYSTEM .. " Remember this about the user: " .. settings.ai_memory
+        return base
+    return base .. " Remember this about the user: " .. settings.ai_memory
 
 func ai_say(t):
     if chat != nil:
@@ -1535,7 +1536,7 @@ func ai_local_start(svc):
     chat.out = AI_DIR .. "/out.txt"
     chat.model = m
     pty_waiting.append(ses)
-    let npred = settings.ai_npred * (1 if (m[7] != "qwen3" or settings.ai_think == 0) else [1, 2, 4, 8][settings.ai_think])        # thinking models need room for their thoughts
+    let npred = settings.ai_npred * [1, 2, 4, 8][settings.ai_think]        # thinking models need room for their thoughts
     ipc.send(svc, "ptyrun\t24\t80\t/\t" .. AI_DIR .. "/bin/sp-ai\t" .. AI_DIR .. "/bin/sp-ai\x1f" .. ai_model_path(m) .. "\x1f" .. AI_DIR .. "/prompt.txt\x1f" .. chat.out .. "\x1f" .. to_string(ctx) .. "\x1f" .. to_string(npred) .. "\x1f" .. pr[1] .. "\t" .. env.join("\x1f"))
 
 # what the model wrote, without llama.cpp's own lines
@@ -1545,11 +1546,7 @@ func ai_clean(raw):
         if l.starts_with("llama_completion:") or l.starts_with("llama_perf") or l.starts_with("[sp-ai]"):
             continue
         keep.append(l)
-    let t = keep.join("\n").replace("[end of text]", "")
-    let e = t.find("</think>")
-    if e >= 0:
-        t = t.slice(e + 8, len(t))                       # the thoughts stay hidden
-    return t.trim()
+    return ai_strip_think(keep.join("\n").replace("[end of text]", ""))
 
 func ai_local_done():
     if chat == nil:
@@ -1764,11 +1761,12 @@ func ai_message(q):
             return nil
         ai_say("Error (HTTP " .. (q[1] if len(q) > 1 else "?") .. "): " .. r[1])
         return nil
+    let answer = ai_strip_think(r[1])
     if chat.compacting:
-        ai_compacted(r[1].trim())
+        ai_compacted(answer)
         return nil
-    chat.msgs.append({role: "assistant", content: r[1].trim()})
-    ai_show("AI", r[1].trim())
+    chat.msgs.append({role: "assistant", content: answer})
+    ai_show("AI", answer)
     ai_commit()
     ai_say("")
 
@@ -1817,13 +1815,34 @@ func ai_current_name():
             return it[1]
     return "Choose a model" if settings.ai_engine == "local" else k.slice(4, len(k))
 
-# the thinking slider works for gpt-oss / qwen3 (online) and for the qwen3-based local models
-func ai_think_on():
+# models with their own thinking mode (the slider sets the effort they are given): gpt-oss and qwen3 (online), the qwen3-based local models
+func ai_think_native():
     if settings.ai_engine == "local":
         let m = ai_model(settings.ai_lmodel)
         return m != nil and m[7] == "qwen3"
     let n = settings.ai_model if settings.ai_model != "" else AI_MODEL
     return n.find("gpt-oss") >= 0 or n.find("qwen3") >= 0
+
+# every other model can be made to think by asking it to write its reasoning between <think> and </think> first (the tags are hidden when the answer is shown)
+func ai_think_on():
+    return true
+
+func ai_think_prompt():
+    if settings.ai_think == 0 or ai_think_native():
+        return ""
+    let how = ["", "Think briefly first.", "Think step by step first, writing out each calculation.", "Think step by step first, writing out each calculation, then check your result once more before answering."][settings.ai_think]
+    return " Before answering, write your reasoning between <think> and </think>. " .. how .. " After </think> give only the final answer."
+
+# the answer without the thoughts
+func ai_strip_think(t):
+    let e = t.find("</think>")
+    if e >= 0:
+        t = t.slice(e + 8, len(t))
+    else:
+        let b = t.find("<think>")
+        if b >= 0:
+            t = "(the model ran out of room while thinking) " .. t.slice(b + 7, len(t)).trim()
+    return t.trim()
 
 func ai_sync_view():
     if chat == nil:
@@ -2021,7 +2040,7 @@ func ai_open(ic = nil):
     func on_think(vv, i):
         settings.ai_think = i
         save_settings()
-        ai_say("Thinking: " .. vv.think_labels[i])
+        ai_say("Thinking: " .. vv.think_labels[i] .. ("" if ai_think_native() or i == 0 else " (this model is asked to think in writing first)"))
     view.on_ctx = on_ctx
     view.on_think = on_think
     view.on_settings = ai_settings
