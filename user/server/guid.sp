@@ -462,9 +462,10 @@ func open_notes(ic = nil, path = "/home/user/hello.txt"):
 func open_files(ic = nil):
     let p = place()
     let cwd = "/home/user"
-    let list = gui.listbox([], nil, 14)
+    let list = gp.FileList(0, 0, 340, 200, [], nil)
     list.set_flex(1)
     let path_label = gui.label(cwd)
+    let count_label = gui.label("", 1, 0)
     func refresh():
         let names = fs.ls(cwd)
         let items = []
@@ -476,6 +477,7 @@ func open_files(ic = nil):
         list.selected = -1
         list.dirty()
         path_label.set_text(cwd)
+        count_label.set_text(to_string(len(names)) .. " items")
     func activate(l):
         let name = l.items[l.selected]
         if name == "..":
@@ -488,8 +490,8 @@ func open_files(ic = nil):
     list.on_select = activate
     # right click on a file or folder: open, copy its path, delete; anywhere: new file / new folder
     func row_name(l):
-        let i = l.top + (l.app.ctx_y - l.abs_y() - 2) // 10
-        if i < 0 or i >= len(l.items) or l.items[i] == "..":
+        let i = l.row_at(l.app.ctx_y)
+        if i < 0 or l.items[i] == "..":
             return nil
         let n = l.items[i]
         return n.slice(0, len(n) - 1) if n.ends_with("/") else n
@@ -533,7 +535,17 @@ func open_files(ic = nil):
         return es
     list.context = file_menu
     refresh()
-    desk.open_window("Files", p[0], p[1], 300, 280, gui.column([path_label, list], 4, 4))
+    func go_up(b):
+        cwd = vfs.dirname(cwd)
+        refresh()
+    func go_home(b):
+        cwd = "/home/user"
+        refresh()
+    func go_root(b):
+        cwd = "/"
+        refresh()
+    let bar = gui.row([gui.button("Up", go_up), gui.button("Home", go_home), gui.button("/", go_root), path_label], 4, 2)
+    desk.open_window("Files", p[0], p[1], 360, 300, gui.column([bar, list, count_label], 4, 6))
     log("open Files")
 
 func open_monitor(ic = nil):
@@ -889,7 +901,11 @@ func open_settings(ic = nil):
     let lock = gui.column([gui.label("Lock screen (Start > Lock, or Ctrl+Alt+L)", 1, 0), lockpw, gui.row([gui.button("Set password", on_lockpw), gui.button("Lock now", lock_now)], 6, 0), lockst,
                            gui.checkbox("Lock at start (needs a password)", settings.lock_boot, on_lockboot),
                            gui.label("Lock after this many idle minutes (0 = never; needs a password)", 1, 0), gui.spinner(settings.lock_idle, 0, 240, 1, on_lockidle)], 4, 8)
-    desk.open_window("Settings", p[0], p[1], 460, 340, gui.tabs(["Appearance", "Display", "Sound", "Mouse", "Pointer", "Startup", "Lock", "Time", "System"], [look, display, sound, mouse, pointer, startup, lock, time, about]))
+    let pages = [look, display, sound, mouse, pointer, startup, lock, time, about]
+    let scrolled = []
+    for pg in pages:
+        scrolled.append(gui.scroll(pg, 0, 0))
+    desk.open_window("Settings", p[0], p[1], 520, 370, gp.SideTabs(["Appearance", "Display", "Sound", "Mouse", "Pointer", "Startup", "Lock", "Time", "System"], scrolled))
     log("open Settings")
 
 func power_off(app):
