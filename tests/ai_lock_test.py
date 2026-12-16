@@ -5,9 +5,10 @@ Each scenario boots the image in QEMU (no display) with a small second disk (vir
 types on the keyboard through the QEMU monitor and reads the serial log.  The "online" AI engine talks to a mock OpenAI-compatible server run here.
 
   lock:  lock at start -> a wrong password is refused, the right one unlocks, and after the idle minutes the screen locks by itself
+  local: the same long conversation with the local engine (an own command that keeps the prompt it gets): compacted by the digest alone, no note request
   chat:  a saved long conversation is opened, the memory (256 characters) is in the system prompt, the conversation is compacted before the
          question is sent (a note request first, then memory message + the last three messages), the answer is saved to /etc/ai.history"""
-import hashlib, http.server, json, os, socket, subprocess, sys, threading, time
+import hashlib, shutil, http.server, json, os, socket, subprocess, sys, threading, time
 
 IMG = sys.argv[1]
 OUT = os.path.join(os.path.dirname(IMG), "shots")
@@ -20,9 +21,28 @@ def check(cond, what):
         fails.append(what)
 
 def sprintfs(img, *a):
-    return subprocess.run([SP, "run", "--allow-read=" + OUT, "--allow-write=" + OUT, "tools/sprintfs.sp", img] + list(a), capture_output=True, text=True).stdout
+    return subprocess.run([SP, "run", "--allow-read=" + OUT, "--allow-read=/usr", "--allow-read=/lib", "--allow-read=/lib64", "--allow-read=/bin", "--allow-write=" + OUT, "tools/sprintfs.sp", img] + list(a), capture_output=True, text=True).stdout
 
-def make_disk(name, files):
+def put_real(img, binpath, made):
+    """a program of the host's distribution with the shared libraries it needs, at the same paths (as os/tests/linux_test.py does)"""
+    real = os.path.realpath(binpath)
+    deps = [real]
+    for line in subprocess.run(["ldd", real], capture_output=True, text=True).stdout.splitlines():
+        parts = line.split()
+        if "=>" in line and len(parts) >= 3 and parts[2].startswith("/"): deps.append(parts[2])
+        elif parts and parts[0].startswith("/"): deps.append(parts[0])
+    for d in deps:
+        guest = os.path.join("/usr/bin", os.path.basename(binpath)) if d == real else d
+        if guest in made: continue
+        made.add(guest)
+        parent = ""
+        for comp in os.path.dirname(guest).strip("/").split("/"):
+            parent += "/" + comp
+            if parent not in made:
+                made.add(parent); sprintfs(img, "mkdir", parent)
+        sprintfs(img, "put", os.path.realpath(d), guest)
+
+def make_disk(name, files, programs=()):
     stage = os.path.join(OUT, name + ".stage")
     os.makedirs(os.path.join(stage, "etc"), exist_ok=True)
     for path, text in files.items():
@@ -30,6 +50,10 @@ def make_disk(name, files):
     img = os.path.join(OUT, name + ".img")
     sprintfs(img, "mkfs", "16")
     sprintfs(img, "putdir", os.path.join(stage, "etc"), "/etc")
+    made = set()
+    for prog in programs:
+        w = shutil.which(prog)
+        if w: put_real(img, w, made)
     return img
 
 class Qemu:
@@ -78,6 +102,31 @@ try:
     check(q.wait("[guid] screen locked", 100, count=2), "lock: the screen locks by itself after the idle minute")
 finally:
     q.close()
+
+# ---- the local engine: compaction by the digest alone ----
+filler = "word " * 420
+msgs = []
+for i in range(3):
+    msgs.append({"role": "user", "content": "Question %d: my dog is Kinako %s" % (i, filler)})
+    msgs.append({"role": "assistant", "content": "Answer %d: %s" % (i, filler)})
+cfg = {"autostart": "AI Chat", "ai_engine": "local", "ai_local": "cat /etc/ai.prompt > /etc/ai.keep; echo LOCALOK", "ai_memory": "My name is Taro.", "aihist": 7, "aitest": "next question"}
+disk = make_disk("local", {"/etc/sprintos.json": json.dumps(cfg), "/etc/ai.history": json.dumps({"chats": [{"id": 7, "title": "long chat", "msgs": msgs}]})}, programs=("dash", "cat", "echo"))
+q = Qemu("local", disk)
+try:
+    check(q.wait("[guid] AI compacted 4 messages (digest)", 90), "local: the conversation is compacted by the digest alone (no model call, no note)")
+    check(q.wait("[guid] AI history saved", 60), "local: the answer of the local command is saved to the history")
+finally:
+    q.close()
+kept = sprintfs(os.path.join(OUT, "local.img"), "cat", "/etc/ai.keep")
+check("[Memory of the earlier conversation]" in kept and "Kinako" in kept and "next question" in kept, "local: the prompt holds the memory message (digest of what was said) and the new question")
+check("My name is Taro." in kept, "local: the 256-character memory is in the prompt")
+check("MEMO" not in kept and 0 < len(kept) < 0.6 * sum(len(m["content"]) for m in msgs), "local: the prompt is smaller than 60 percent of the original conversation (%d bytes)" % len(kept))
+saved = sprintfs(os.path.join(OUT, "local.img"), "cat", "/etc/ai.history")
+try:
+    chats = json.loads(saved)["chats"]
+    check(chats[0]["msgs"][-1]["content"] == "LOCALOK" and chats[0]["msgs"][0]["content"].startswith("[Memory of"), "local: the saved conversation holds the memory message and the answer")
+except Exception as e:
+    check(False, "local: /etc/ai.history can be read back (%s)" % e)
 
 # ---- the AI chat ----
 requests = []

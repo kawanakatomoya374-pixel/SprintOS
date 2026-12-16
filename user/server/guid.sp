@@ -1351,6 +1351,7 @@ func ai_compact_finish(note):
     chat.real = nil
     chat.busy = true
     chat.view.set_busy(true)
+    log("AI compacted " .. to_string(n - 3) .. " messages (" .. ("note + digest" if note != "" else "digest") .. ")")
     ai_say("Compacted " .. to_string(n - 3) .. " messages (" .. ("note + digest" if note != "" else "digest") .. ")")
     let svc = linux_service()
     if svc == nil:
